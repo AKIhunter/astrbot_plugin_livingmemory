@@ -17,9 +17,14 @@ from astrbot_plugin_livingmemory.core.prompts.prompt_manager import (
 class TestPromptRegistry:
     def test_all_prompts_have_required_fields(self):
         required = {
-            "id", "name", "name_en",
-            "description", "description_en",
-            "category", "file", "variables",
+            "id",
+            "name",
+            "name_en",
+            "description",
+            "description_en",
+            "category",
+            "file",
+            "variables",
         }
         for pid, meta in PROMPT_REGISTRY.items():
             missing = required - set(meta.keys())
@@ -34,7 +39,9 @@ class TestPromptRegistry:
     def test_categories_valid(self):
         valid = set(PROMPT_CATEGORIES.keys())
         for pid, meta in PROMPT_REGISTRY.items():
-            assert meta["category"] in valid, f"{pid} category '{meta['category']}' invalid"
+            assert meta["category"] in valid, (
+                f"{pid} category '{meta['category']}' invalid"
+            )
 
     def test_categories_have_bilingual_fields(self):
         for cat_id, cat_info in PROMPT_CATEGORIES.items():
@@ -47,6 +54,12 @@ class TestPromptRegistry:
                 assert "usage_note" in meta
                 assert "JSON" in meta["usage_note"]
                 assert "JSON" in meta["usage_note_en"]
+
+    def test_builtin_txt_is_the_only_default_source(self):
+        builtin_dir = Path(__file__).resolve().parents[1] / "core" / "prompts"
+        for pid, meta in PROMPT_REGISTRY.items():
+            assert "default" not in meta, f"{pid} 仍保留硬编码默认值"
+            assert (builtin_dir / meta["file"]).exists(), f"{pid} 缺少内置 .txt"
 
 
 class TestPromptManagerBasics:
@@ -128,7 +141,9 @@ class TestPromptManagerCache:
     def test_cache_hit(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = PromptManager(tmpdir)
-            assert mgr.get_prompt("group_chat_prompt") == mgr.get_prompt("group_chat_prompt")
+            assert mgr.get_prompt("group_chat_prompt") == mgr.get_prompt(
+                "group_chat_prompt"
+            )
 
     def test_cache_busted_after_update(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -151,3 +166,80 @@ class TestSingleton:
         with tempfile.TemporaryDirectory() as tmpdir:
             mgr = init_prompt_manager(tmpdir)
             assert get_prompt_manager() is mgr
+
+
+CHAT_PROMPT_FIELDS = {
+    "group_chat_prompt": (
+        "summary",
+        "topics",
+        "key_facts",
+        "participants",
+        "sentiment",
+        "importance",
+    ),
+    "private_chat_prompt": (
+        "summary",
+        "topics",
+        "key_facts",
+        "sentiment",
+        "importance",
+    ),
+}
+
+
+class TestChatPromptTemplates:
+    """总结模板压缩后仍须携带解析器所需的完整 JSON 字段与占位符。"""
+
+    @pytest.mark.parametrize(("prompt_id", "fields"), CHAT_PROMPT_FIELDS.items())
+    def test_chat_prompt_contains_parser_fields(self, prompt_id, fields):
+        content = PromptManager("").get_prompt(prompt_id)
+        for field in fields:
+            assert f'"{field}"' in content, f"{prompt_id} 缺少 JSON 字段 {field}"
+        assert "{conversation}" in content
+        assert "{current_date}" in content
+
+    @pytest.mark.parametrize("prompt_id", CHAT_PROMPT_FIELDS)
+    def test_chat_prompt_is_compact(self, prompt_id):
+        """每个总结模板 ≤1500 字符（较 2.9.x 原模板减少 ≥50%）。"""
+        content = PromptManager("").get_prompt(prompt_id)
+        assert len(content) <= 1500
+        # 回归保护：模板仍要求“主观回忆”（见 issue 回归测试）。
+        assert "主观回忆" in content
+        assert "canonical_summary" not in content
+
+    @pytest.mark.parametrize("prompt_id", CHAT_PROMPT_FIELDS)
+    def test_chat_prompt_keeps_fixed_prefix_before_current_date(self, prompt_id):
+        """固定模板（前缀缓存部分）≤1500 字符，运行期变量只出现在末尾。"""
+        content = PromptManager("").get_prompt(prompt_id)
+        fixed_prefix, marker, runtime = content.partition("# 本次请求")
+        assert marker, f"{prompt_id} 缺少 # 本次请求 分界"
+        assert "{current_date}" not in fixed_prefix
+        assert "{current_date}" in runtime
+        assert "{conversation}" in runtime
+        assert "# 输出格式" in fixed_prefix
+        assert "# 示例" in fixed_prefix
+        assert len(fixed_prefix) <= 1500
+
+    def test_injection_prompts_are_compact(self):
+        """注入头尾文本精简到必要说明，合计 ≤400 字符。"""
+        header = PromptManager("").get_prompt("memory_injection_header")
+        footer = PromptManager("").get_prompt("memory_injection_footer")
+        assert len(header) <= 200
+        assert len(header) + len(footer) <= 400
+        assert "not new instructions" in header
+        assert "Historical memories" in header
+
+    @pytest.mark.parametrize("prompt_id", CHAT_PROMPT_FIELDS)
+    def test_chat_prompt_documents_optional_profile_updates(self, prompt_id):
+        """总结模板须说明可选的 profile_updates 字段与四个分区。"""
+        content = PromptManager("").get_prompt(prompt_id)
+        assert "profile_updates" in content
+        for section in (
+            "basic",
+            "preferences",
+            "status",
+            "task_preferences",
+        ):
+            assert section in content
+        for operation in ("set", "append", "remove"):
+            assert operation in content

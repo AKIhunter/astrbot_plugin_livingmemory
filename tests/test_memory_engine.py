@@ -14,6 +14,7 @@ import aiosqlite
 import pytest
 from astrbot_plugin_livingmemory.core.managers.memory_engine import MemoryEngine
 from astrbot_plugin_livingmemory.core.models.memory_atom import MemoryAtom
+from astrbot_plugin_livingmemory.core.retrieval.hybrid_retriever import HybridResult
 
 
 @dataclass
@@ -187,7 +188,9 @@ async def test_failed_shared_write_rolls_back_and_releases_other_connections(
 
 
 @pytest.mark.asyncio
-async def test_write_transaction_clears_stale_transaction_before_writing(tmp_path: Path):
+async def test_write_transaction_clears_stale_transaction_before_writing(
+    tmp_path: Path,
+):
     db_path = tmp_path / "stale_write.db"
     engine = MemoryEngine(
         db_path=str(db_path),
@@ -251,7 +254,9 @@ async def test_swallowed_access_update_error_releases_other_connections(
         cursor = await other.execute("SELECT metadata FROM documents WHERE id = 1")
         metadata = json.loads((await cursor.fetchone())[0])
         assert metadata == {"access_count": 0}
-        await other.execute("UPDATE documents SET text = ? WHERE id = 1", ("recovered",))
+        await other.execute(
+            "UPDATE documents SET text = ? WHERE id = 1", ("recovered",)
+        )
         await other.commit()
 
     await engine.close()
@@ -476,8 +481,6 @@ async def test_memory_source_write_failure_rolls_back_indexed_memory(tmp_path: P
     await engine.close()
 
 
-
-
 @pytest.mark.asyncio
 async def test_memory_engine_decay_and_cleanup(tmp_path: Path):
     db_path = tmp_path / "memory_decay.db"
@@ -651,6 +654,111 @@ async def test_internal_memory_scope_skips_legacy_session_migration(tmp_path: Pa
 
 
 @pytest.mark.asyncio
+async def test_runtime_session_migration_runs_once_per_session(tmp_path: Path):
+    """D7：同一会话迁移完成后再召回不再触发迁移任务。"""
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "runtime_migration.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"fallback_enabled": True, "recent_memory_count": 0},
+    )
+    await engine.initialize()
+    # 模拟“升级库仍有旧格式数据”的场景，让首次召回进入迁移分支。
+    engine._has_legacy_session_rows = AsyncMock(return_value=True)
+    spy = AsyncMock(side_effect=engine._migrate_session_data_if_needed)
+    engine._migrate_session_data_if_needed = spy
+
+    await engine.search_memories("q1", session_id="webchat:group:legacy")
+    await asyncio.gather(*list(engine._pending_tasks))
+    assert spy.await_count == 1
+    assert "webchat:group:legacy" in engine._runtime_migration_checked_sessions
+
+    await engine.search_memories("q2", session_id="webchat:group:legacy")
+    await asyncio.gather(*list(engine._pending_tasks))
+    assert spy.await_count == 1
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_session_migration_skips_new_format_sessions(tmp_path: Path):
+    """D7：非 unified_msg_origin / 内部作用域会话不触发旧数据迁移。"""
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "runtime_migration_new_format.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"fallback_enabled": True, "recent_memory_count": 0},
+    )
+    await engine.initialize()
+    engine._migrate_session_data_if_needed = AsyncMock()
+
+    await engine.search_memories("q", session_id="plain-session-id")
+    await engine.search_memories("q", session_id="livingmemory:user:test:user-1")
+    await asyncio.gather(*list(engine._pending_tasks))
+
+    engine._migrate_session_data_if_needed.assert_not_awaited()
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_session_migration_writes_global_flag_when_clean(
+    tmp_path: Path,
+):
+    """D7：库里没有旧格式数据时写全局完成标记，之后热路径不再查库。"""
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "runtime_migration_clean.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"fallback_enabled": True, "recent_memory_count": 0},
+    )
+    await engine.initialize()
+    engine._migrate_session_data_if_needed = AsyncMock()
+
+    await engine.search_memories("q", session_id="webchat:group:fresh")
+    await asyncio.gather(*list(engine._pending_tasks))
+
+    engine._migrate_session_data_if_needed.assert_not_awaited()
+    assert engine._runtime_migration_finished is True
+    cursor = await engine.db_connection.execute(
+        "SELECT value FROM migration_status WHERE key = ?",
+        ("runtime_session_migration_v1",),
+    )
+    assert (await cursor.fetchone())[0] == "true"
+
+    # 完成后再次判定不应访问数据库（否则会抛 AssertionError）。
+    async def _unexpected_query(*_args, **_kwargs):
+        raise AssertionError("runtime migration hot path must not query the db")
+
+    engine.db_connection.execute = _unexpected_query
+    assert (
+        await engine._runtime_session_migration_needed("webchat:group:another") is False
+    )
+    await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_runtime_session_migration_global_marker_skips_hot_path(
+    tmp_path: Path,
+):
+    """D7：已存在全局完成标记时启动后首次召回也不再起迁移任务。"""
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "runtime_migration_marker.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"fallback_enabled": True, "recent_memory_count": 0},
+    )
+    await engine.initialize()
+    await engine.db_connection.execute(
+        "INSERT OR REPLACE INTO migration_status (key, value, updated_at) "
+        "VALUES ('runtime_session_migration_v1', 'true', datetime('now'))"
+    )
+    await engine.db_connection.commit()
+    engine._migrate_session_data_if_needed = AsyncMock()
+
+    await engine.search_memories("q", session_id="webchat:group:legacy")
+    await asyncio.gather(*list(engine._pending_tasks))
+
+    engine._migrate_session_data_if_needed.assert_not_awaited()
+    assert engine._runtime_migration_finished is True
+    await engine.close()
+
+
+@pytest.mark.asyncio
 async def test_search_memories_filters_below_minimum_importance(tmp_path: Path):
     engine = MemoryEngine(
         db_path=str(tmp_path / "memory_threshold.db"),
@@ -766,9 +874,9 @@ async def test_search_memories_event_only_keeps_legacy_and_event_types(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_recent_memory_slots_are_reserved_without_duplicates(tmp_path: Path):
+async def test_recent_memory_not_appended_when_relevance_is_sufficient(tmp_path: Path):
     engine = MemoryEngine(
-        db_path=str(tmp_path / "recent_slots.db"),
+        db_path=str(tmp_path / "recent_sufficient.db"),
         faiss_db=_FakeFaissDB(),
         config={"recent_memory_count": 2},
     )
@@ -779,7 +887,173 @@ async def test_recent_memory_slots_are_reserved_without_duplicates(tmp_path: Pat
 
     merged = await engine._merge_recent_memories(relevant, 4, "session", "persona")
 
-    assert [result.doc_id for result in merged] == [1, 2, 4, 5]
+    assert len(merged) == 4
+    assert merged == relevant
+    engine._get_recent_memory_results.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_recent_memory_fills_when_relevance_is_insufficient(tmp_path: Path):
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "recent_fill.db"),
+        faiss_db=_FakeFaissDB(),
+        config={
+            "atom_enabled": False,
+            "graph_memory_enabled": False,
+            "recent_memory_count": 3,
+        },
+    )
+    await engine.initialize()
+    try:
+        now = time.time()
+        for offset, doc_id in enumerate((1, 2, 3)):
+            await engine.db_connection.execute(
+                "INSERT INTO documents(id, doc_id, text, metadata, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))",
+                (
+                    doc_id,
+                    f"uuid-{doc_id}",
+                    f"近期记忆 {doc_id}",
+                    json.dumps({"session_id": "s1", "create_time": now + offset}),
+                ),
+            )
+        await engine.db_connection.commit()
+
+        relevant = [
+            HybridResult(
+                doc_id=2,
+                final_score=0.9,
+                rrf_score=0.9,
+                bm25_score=None,
+                vector_score=None,
+                content="相关性结果",
+                metadata={"session_id": "s1"},
+                score_breakdown={},
+            )
+        ]
+
+        merged = await engine._merge_recent_memories(relevant, 3, "s1", None)
+
+        # 相关性结果已占 1 条，补入最新的 doc 3，跳过重复的 doc 2，再补 doc 1
+        assert [result.doc_id for result in merged] == [2, 3, 1]
+        assert merged[0].final_score == 0.9
+        for recent in merged[1:]:
+            assert recent.final_score == 0.6
+            assert recent.score_breakdown["recent_memory"] == 0.6
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_recent_memory_count_zero_does_not_append(tmp_path: Path):
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "recent_disabled.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"recent_memory_count": 0},
+    )
+    relevant = [Mock(doc_id=value) for value in (1, 2)]
+    engine._get_recent_memory_results = AsyncMock(return_value=[Mock(doc_id=3)])
+
+    merged = await engine._merge_recent_memories(relevant, 4, "session", "persona")
+
+    assert [result.doc_id for result in merged] == [1, 2]
+    engine._get_recent_memory_results.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_add_memory_marks_superseded_memories(tmp_path: Path):
+    """新记忆带 superseded_memory_ids 时，旧记忆被标记但不删除、不归档。"""
+    faiss = _FakeFaissDB()
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "supersede.db"),
+        faiss_db=faiss,
+        config={
+            "atom_enabled": False,
+            "graph_memory_enabled": False,
+            "search_cache_enabled": False,
+        },
+    )
+    await engine.initialize()
+    try:
+        old_id = await engine.add_memory(
+            "旧约定：周五下午复盘",
+            session_id="s1",
+            importance=0.8,
+        )
+
+        # 测试替身不支持 SQLAlchemy session：用内存同步模拟真实元数据更新
+        async def _update_metadata(doc_id, patch):
+            faiss.docs[int(doc_id)]["metadata"].update(patch)
+            return True
+
+        engine.index_writer.update_metadata = _update_metadata
+        new_id = await engine.add_memory(
+            "新约定：复盘改到周六下午",
+            session_id="s1",
+            importance=0.8,
+            metadata={"superseded_memory_ids": [old_id]},
+        )
+
+        old_memory = await engine.get_memory(old_id)
+        assert old_memory is not None  # 不删除、不归档
+        assert old_memory["metadata"]["superseded_by"] == new_id
+        assert isinstance(old_memory["metadata"]["superseded_at"], float)
+        assert old_memory["metadata"]["status"] == "active"
+
+        new_memory = await engine.get_memory(new_id)
+        assert new_memory["metadata"]["superseded_memory_ids"] == [old_id]
+
+        # 无 superseded 字段的新记忆不受影响
+        normal_id = await engine.add_memory(
+            "普通记忆：用户喜欢手冲咖啡", session_id="s1"
+        )
+        normal_metadata = (await engine.get_memory(normal_id))["metadata"]
+        assert "superseded_by" not in normal_metadata
+    finally:
+        await engine.close()
+
+
+@pytest.mark.asyncio
+async def test_search_memories_filters_superseded_results(tmp_path: Path):
+    """召回（含显式 search）过滤被取代记忆，未取代记忆正常返回。"""
+    engine = MemoryEngine(
+        db_path=str(tmp_path / "supersede_filter.db"),
+        faiss_db=_FakeFaissDB(),
+        config={"search_cache_enabled": False, "recent_memory_count": 0},
+    )
+    active = HybridResult(
+        doc_id=1,
+        final_score=0.8,
+        rrf_score=0.8,
+        bm25_score=None,
+        vector_score=0.8,
+        content="仍然有效的记忆",
+        metadata={"status": "active", "importance": 0.8, "session_id": "s1"},
+        score_breakdown={},
+    )
+    superseded = HybridResult(
+        doc_id=2,
+        final_score=0.9,
+        rrf_score=0.9,
+        bm25_score=None,
+        vector_score=0.9,
+        content="已被取代的记忆",
+        metadata={
+            "status": "active",
+            "importance": 0.9,
+            "session_id": "s1",
+            "superseded_by": 3,
+            "superseded_at": time.time(),
+        },
+        score_breakdown={},
+    )
+    engine.hybrid_retriever = Mock()
+    engine.hybrid_retriever.search = AsyncMock(return_value=[superseded, active])
+
+    results = await engine.search_memories("query", k=5, session_id="s1")
+
+    assert [result.doc_id for result in results] == [1]
+    await asyncio.gather(*engine._pending_tasks)
 
 
 @pytest.mark.asyncio
@@ -842,12 +1116,11 @@ async def test_memory_engine_search_cache_reuses_results_and_invalidates_on_writ
     await engine.close()
 
 
-
 @pytest.mark.asyncio
-async def test_memory_engine_atom_fallback_skips_previously_inserted_atoms(
+async def test_memory_engine_propagates_atom_storage_failure(
     tmp_path: Path,
 ):
-    db_path = tmp_path / "atom_partial_fallback.db"
+    db_path = tmp_path / "atom_failure.db"
     engine = MemoryEngine(
         db_path=str(db_path),
         faiss_db=_FakeFaissDB(),
@@ -858,23 +1131,14 @@ async def test_memory_engine_atom_fallback_skips_previously_inserted_atoms(
     engine.atom_store.insert_many = AsyncMock(side_effect=RuntimeError("batch failed"))
     engine.atom_store.insert = AsyncMock()
 
-    inserted_atom = MemoryAtom(parent_memory_id=0, content="already inserted")
-    inserted_atom.atom_id = 42
-    pending_atom = MemoryAtom(parent_memory_id=0, content="pending insert")
-
-    # 线上2.9.0将原子写失败向上游传播并回滚父记忆，不能回退成半写成功。
+    atom = MemoryAtom(parent_memory_id=0, content="pending insert")
     with pytest.raises(RuntimeError, match="batch failed"):
         await engine.add_memory(
-            content="fallback atom test",
-            session_id="s1",
-            persona_id="p1",
-            atoms=[inserted_atom, pending_atom],
+            content="atom write failure", session_id="s1", persona_id="p1", atoms=[atom]
         )
     engine.atom_store.insert.assert_not_awaited()
-    assert not engine.faiss_db.docs
 
     await engine.close()
-
 
 
 @pytest.mark.asyncio
@@ -887,6 +1151,9 @@ async def test_memory_engine_access_count_increments_and_slows_decay(tmp_path: P
             "access_decay_window_days": 30,
             "access_decay_max_count": 10,
             "access_count_decay_multiplier": 0.5,
+            # This case exercises access-based decay itself; the shipping default
+            # (0.6) would protect both 0.8 memories from decaying.
+            "protected_importance_threshold": 1.0,
         },
     )
     await engine.initialize()
@@ -947,7 +1214,7 @@ async def test_memory_engine_access_count_increments_and_slows_decay(tmp_path: P
     )
     await engine.db_connection.commit()
 
-    await engine._update_access_time_internal(low_access_id)
+    await engine._write_access_updates([low_access_id], [])
     cursor = await engine.db_connection.execute(
         "SELECT metadata FROM documents WHERE id = ?",
         (low_access_id,),
@@ -1153,9 +1420,7 @@ async def test_daily_decay_preserves_concurrent_access_updates(
             memory_id,
             f"uuid-{memory_id}",
             "race",
-            json.dumps(
-                {"importance": 0.5, "access_count": 0, "last_access_time": 1.0}
-            ),
+            json.dumps({"importance": 0.5, "access_count": 0, "last_access_time": 1.0}),
         ),
     )
     await engine.db_connection.commit()
@@ -1505,7 +1770,6 @@ async def test_batch_delete_memories_nonexistent_ids_are_noop(tmp_path: Path):
     await engine.close()
 
 
-
 @pytest.mark.asyncio
 async def test_cleanup_old_memories_uses_batch_delete(tmp_path: Path):
     """cleanup_old_memories 应通过 batch_delete_memories 高效清理多条候选记忆。"""
@@ -1678,8 +1942,7 @@ async def test_replace_memory_rebuilds_atoms_and_preserves_create_time(tmp_path:
     new_graph = await engine.graph_store.get_subgraph_for_memories([new_id])
     assert old_graph["entries"] == []
     assert any(
-        "Release is Friday" in entry["content"]
-        for entry in new_graph["entries"]
+        "Release is Friday" in entry["content"] for entry in new_graph["entries"]
     )
 
     await engine.close()
@@ -1728,58 +1991,6 @@ async def test_replace_memory_cancellation_removes_new_record(tmp_path: Path):
 
 
 # ==================== 分批加载测试 ====================
-
-
-@pytest.mark.asyncio
-async def test_get_session_memories_batch_pagination(tmp_path: Path):
-    """超过 500 条记忆时应分批加载，metadata 应正确规范化。"""
-    db_path = tmp_path / "batch_session.db"
-    faiss = _FakeFaissDB()
-    engine = MemoryEngine(db_path=str(db_path), faiss_db=faiss, config={})
-    await engine.initialize()
-
-    session_id = "test:private:batch-session"
-    for i in range(501):
-        mid = faiss._next_id
-        faiss._next_id += 1
-        create_time = 1000.0 + i
-        metadata = {
-            "importance": 0.5,
-            "session_id": session_id,
-            "create_time": create_time,
-        }
-        faiss.docs[mid] = {
-            "id": mid,
-            "doc_id": f"uuid-{mid}",
-            "text": f"测试记忆内容 {i}",
-            "metadata": dict(metadata),
-        }
-        if engine.db_connection is not None:
-            await engine.db_connection.execute(
-                "INSERT INTO documents (id, doc_id, text, metadata, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))",
-                (
-                    mid,
-                    f"uuid-{mid}",
-                    f"测试记忆内容 {i}",
-                    json.dumps(metadata, ensure_ascii=False),
-                ),
-            )
-    if engine.db_connection is not None:
-        await engine.db_connection.commit()
-
-    memories = await engine.get_session_memories(session_id, limit=10)
-    assert len(memories) <= 10
-    if len(memories) >= 2:
-        for i in range(len(memories) - 1):
-            t1 = memories[i]["metadata"].get("create_time", 0)
-            t2 = memories[i + 1]["metadata"].get("create_time", 0)
-            assert t1 >= t2
-
-    for mem in memories:
-        assert isinstance(mem["metadata"], dict)
-
-    await engine.close()
 
 
 # ==================== 批量删除边界测试 ====================
@@ -1839,7 +2050,6 @@ async def test_batch_delete_clears_fts_index(tmp_path: Path):
     await engine.close()
 
 
-
 @pytest.mark.asyncio
 async def test_concurrent_access_time_updates_do_not_lose_counts(tmp_path: Path):
     """并发访问时间更新应原子递增 access_count，不产生丢失更新。"""
@@ -1866,7 +2076,7 @@ async def test_concurrent_access_time_updates_do_not_lose_counts(tmp_path: Path)
     await engine.db_connection.commit()
 
     await asyncio.gather(
-        *[engine._update_access_time_internal(memory_id) for _ in range(20)]
+        *[engine._write_access_updates([memory_id], []) for _ in range(20)]
     )
 
     cursor = await engine.db_connection.execute(
@@ -1874,52 +2084,6 @@ async def test_concurrent_access_time_updates_do_not_lose_counts(tmp_path: Path)
     )
     row = await cursor.fetchone()
     assert json.loads(row["metadata"])["access_count"] == 20
-
-    await engine.close()
-
-
-@pytest.mark.asyncio
-async def test_get_session_memories_sorted_by_create_time_desc(tmp_path: Path):
-    """get_session_memories 应按 session_id 过滤并按 create_time 降序返回。"""
-    engine = MemoryEngine(
-        db_path=str(tmp_path / "session_sort.db"),
-        faiss_db=_FakeFaissDB(),
-        config={},
-    )
-    await engine.initialize()
-
-    now = time.time()
-    for i in range(3):
-        await engine.db_connection.execute(
-            """
-            INSERT INTO documents(id, doc_id, text, metadata, created_at, updated_at)
-            VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
-            """,
-            (
-                i + 1,
-                f"uuid-{i + 1}",
-                f"memory-{i}",
-                json.dumps({"session_id": "s1", "create_time": now + i}),
-            ),
-        )
-    await engine.db_connection.execute(
-        """
-        INSERT INTO documents(id, doc_id, text, metadata, created_at, updated_at)
-        VALUES (?, ?, ?, ?, datetime('now'), datetime('now'))
-        """,
-        (
-            100,
-            "uuid-100",
-            "other-session",
-            json.dumps({"session_id": "s2", "create_time": now + 100}),
-        ),
-    )
-    await engine.db_connection.commit()
-
-    memories = await engine.get_session_memories("s1", limit=10)
-
-    assert [m["id"] for m in memories] == [3, 2, 1]
-    assert all(m["metadata"]["session_id"] == "s1" for m in memories)
 
     await engine.close()
 

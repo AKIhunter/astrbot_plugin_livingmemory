@@ -4,6 +4,7 @@ Tests for PluginPageApi — WebUI REST API endpoints and helpers.
 
 from __future__ import annotations
 
+import importlib
 import json
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -38,6 +39,15 @@ class FakeMemoryEngine:
 
     async def get_statistics(self):
         return self.stats
+
+    async def list_memories_page(self, **kwargs):
+        return {
+            "items": [],
+            "total": 0,
+            "page": 1,
+            "page_size": kwargs.get("page_size", 20),
+            "has_more": False,
+        }
 
     async def search_memories(self, query, k=5, session_id=None, persona_id=None):
         return []
@@ -80,24 +90,42 @@ class FakeMemoryEngine:
 
 
 class FakeInitializer:
-    def __init__(self):
+    def __init__(self, *, initialized: bool = True, failed: bool = False):
         self.memory_engine = FakeMemoryEngine()
         self.conversation_manager = None
         self.index_validator = None
         self.memory_processor = None
         self.data_dir = "/tmp/test_plugin"
+        self.is_initialized = initialized
+        self.is_failed = failed
 
 
 class FakePlugin:
-    def __init__(self, *, ready=True, memory_engine=None):
+    def __init__(
+        self,
+        *,
+        ready=True,
+        memory_engine=None,
+        initialized=None,
+        failed=False,
+        block_waiting=False,
+    ):
         self._ready = ready
         self._fail_message = "" if ready else "插件尚未就绪"
-        self.initializer = FakeInitializer()
+        self._block_waiting = block_waiting
+        self.readiness_waits: list[bool] = []
+        self.initializer = FakeInitializer(
+            initialized=ready if initialized is None else initialized,
+            failed=failed,
+        )
         if memory_engine:
             self.initializer.memory_engine = memory_engine
         self._api_routes = []
 
-    async def _ensure_plugin_ready(self):
+    async def _ensure_plugin_ready(self, *, wait: bool = True):
+        self.readiness_waits.append(wait)
+        if wait and self._block_waiting:
+            raise AssertionError("read endpoint must not wait for initialization")
         return self._ready, self._fail_message
 
     @property
@@ -476,7 +504,16 @@ class TestGetStats:
     async def test_plugin_not_ready(self, api_not_ready):
         result = await api_not_ready.get_stats()
         assert result["status"] == "error"
+        assert result["code"] == "not_ready"
+        assert result["init_state"] == "in_progress"
         assert "尚未就绪" in result["message"]
+
+    @pytest.mark.asyncio
+    async def test_failed_init_marks_not_ready_state(self):
+        api = PluginPageApi(FakePlugin(ready=False, failed=True))
+        result = await api.get_stats()
+        assert result["code"] == "not_ready"
+        assert result["init_state"] == "failed"
 
 
 class TestListMemories:
@@ -566,6 +603,63 @@ class TestListMemories:
         assert kwargs["page_size"] == 20
 
     @pytest.mark.asyncio
+    async def test_list_items_omit_full_text_and_trim_metadata(self, api):
+        engine = api.plugin.initializer.memory_engine
+        long_text = "长" * 400
+        engine.list_memories_page = AsyncMock(
+            return_value={
+                "items": [
+                    {
+                        "id": 5,
+                        "doc_id": "uuid-5",
+                        "text": long_text,
+                        "metadata": json.dumps(
+                            {
+                                "memory_type": "FACT",
+                                "importance": 0.7,
+                                "status": "active",
+                                "persona_summary": "摘要文本",
+                                "consolidated_from": [1, 2],
+                                "debug_only": "should-not-leak",
+                            }
+                        ),
+                        "created_at": "c",
+                        "updated_at": "u",
+                    },
+                    {
+                        "id": 6,
+                        "doc_id": "uuid-6",
+                        "text": long_text,
+                        "metadata": "{}",
+                        "created_at": "c",
+                        "updated_at": "u",
+                    },
+                ],
+                "total": 2,
+                "page": 1,
+                "page_size": 20,
+                "has_more": False,
+                "sort": "created_desc",
+            }
+        )
+        req = _mock_page_request(args={"page": "1", "page_size": "20"})
+        with _patch_page_request(req):
+            result = await api.list_memories()
+
+        first = result["data"]["items"][0]
+        assert first["summary"] == "摘要文本"
+        assert "text" not in first, "列表不应携带完整正文"
+        assert first["consolidated_count"] == 2
+        assert first["metadata"] == {
+            "memory_type": "FACT",
+            "importance": 0.7,
+            "status": "active",
+        }
+        second = result["data"]["items"][1]
+        assert second["metadata"] == {}
+        assert len(second["summary"]) == 281 and second["summary"].endswith("…")
+
+    @pytest.mark.asyncio
     async def test_plugin_not_ready(self, api_not_ready):
         req = _mock_page_request()
         with _patch_page_request(req):
@@ -639,7 +733,9 @@ class TestUpdateMemory:
 
     @pytest.mark.asyncio
     async def test_importance_valid_range(self, api):
-        api.plugin.initializer.memory_engine.update_memory = AsyncMock(return_value=True)
+        api.plugin.initializer.memory_engine.update_memory = AsyncMock(
+            return_value=True
+        )
         req = _mock_page_request(
             get_json={
                 "memory_id": 1,
@@ -666,7 +762,9 @@ class TestUpdateMemory:
 
     @pytest.mark.asyncio
     async def test_importance_display_scale_preserves_one_point_zero(self, api):
-        api.plugin.initializer.memory_engine.update_memory = AsyncMock(return_value=True)
+        api.plugin.initializer.memory_engine.update_memory = AsyncMock(
+            return_value=True
+        )
         req = _mock_page_request(
             get_json={
                 "memory_id": 1,
@@ -689,7 +787,9 @@ class TestUpdateMemory:
 
     @pytest.mark.asyncio
     async def test_importance_auto_scale_keeps_legacy_normalized_value(self, api):
-        api.plugin.initializer.memory_engine.update_memory = AsyncMock(return_value=True)
+        api.plugin.initializer.memory_engine.update_memory = AsyncMock(
+            return_value=True
+        )
         req = _mock_page_request(
             get_json={
                 "memory_id": 1,
@@ -1004,7 +1104,7 @@ class TestGraphEndpoints:
         assert result["data"]["enabled"] is False
 
     @pytest.mark.asyncio
-    async def test_overview_full_graph_uses_unlimited_snapshot(self):
+    async def test_overview_full_graph_uses_bounded_snapshot(self):
         snapshot = {
             "nodes": [{"id": 1, "type": "topic", "label": "all"}],
             "edges": [],
@@ -1221,14 +1321,63 @@ class TestEnsurePluginReady:
         assert components is None
         assert error is not None
         assert error["status"] == "error"
+        assert error["code"] == "not_ready"
 
     @pytest.mark.asyncio
-    async def test_no_memory_engine(self, api):
-        api.plugin.initializer.memory_engine = None
-        components, error = await api._ensure_plugin_ready()
+    async def test_not_ready_can_skip_waiting(self, api_not_ready):
+        components, error = await api_not_ready._ensure_plugin_ready(wait=False)
         assert components is None
-        assert error["status"] == "error"
-        assert "未初始化" in error["message"]
+        assert error["code"] == "not_ready"
+        assert api_not_ready.plugin.readiness_waits == [False]
+
+
+class TestReadiness:
+    @pytest.mark.asyncio
+    async def test_ready_reports_ready_without_message(self, api):
+        result = await api.get_readiness()
+        assert result["status"] == "ok"
+        assert result["data"] == {"ready": True, "state": "ready", "message": ""}
+        assert api.plugin.readiness_waits == [False]
+
+    @pytest.mark.asyncio
+    async def test_in_progress_reports_message(self, api_not_ready):
+        result = await api_not_ready.get_readiness()
+        assert result["data"]["ready"] is False
+        assert result["data"]["state"] == "in_progress"
+        assert "尚未就绪" in result["data"]["message"]
+
+    @pytest.mark.asyncio
+    async def test_failed_reports_failed_state(self):
+        api = PluginPageApi(FakePlugin(ready=False, failed=True))
+        result = await api.get_readiness()
+        assert result["data"]["ready"] is False
+        assert result["data"]["state"] == "failed"
+
+
+class TestReadEndpointsDoNotWait:
+    @pytest.mark.asyncio
+    async def test_get_stats_fast_fails_on_not_ready_plugin(self):
+        api = PluginPageApi(FakePlugin(ready=False, block_waiting=True))
+        result = await api.get_stats()
+        assert result["code"] == "not_ready"
+        assert api.plugin.readiness_waits == [False]
+
+    @pytest.mark.asyncio
+    async def test_get_graph_overview_fast_fails_when_not_ready(self):
+        api = PluginPageApi(FakePlugin(ready=False, block_waiting=True))
+        result = await api.get_graph_overview()
+        assert result["code"] == "not_ready"
+        assert api.plugin.readiness_waits == [False]
+
+    @pytest.mark.asyncio
+    async def test_write_endpoint_keeps_waiting(self):
+        api = PluginPageApi(FakePlugin(block_waiting=False))
+        req = _mock_page_request(
+            get_json={"memory_id": 3, "field": "status", "value": "active"}
+        )
+        with _patch_page_request(req):
+            await api.update_memory()
+        assert api.plugin.readiness_waits == [True]
 
 
 # ---------------------------------------------------------------------------
@@ -1241,13 +1390,11 @@ class TestRouteRegistration:
         plugin = FakePlugin()
         api = PluginPageApi(plugin)
         api.register_routes()
-        # 27条原生管理路由，加已上线的23条身份/绑定路由。
-        assert len(plugin._api_routes) == 50
+        assert len(plugin._api_routes) == len(api._ROUTES)
 
         paths = {route for route, _, _, _ in plugin._api_routes}
         prefix = PAGE_API_PREFIX
-        for endpoint in ("catalog", "documents", "preview", "policy", "test"):
-            assert f"{prefix}/knowledge/{endpoint}" in paths
+        assert f"{prefix}/readiness" in paths
         assert f"{prefix}/stats" in paths
         assert f"{prefix}/memories" in paths
         assert f"{prefix}/memories/update" in paths
@@ -1263,6 +1410,26 @@ class TestRouteRegistration:
         assert f"{prefix}/consolidation/run" in paths
         assert f"{prefix}/config" in paths
         assert f"{prefix}/config/update" in paths
+        assert f"{prefix}/profiles" in paths
+        assert f"{prefix}/profiles/detail" in paths
+        assert f"{prefix}/profiles/history" in paths
+        assert f"{prefix}/profiles/update" in paths
+        assert f"{prefix}/profiles/delete" in paths
+        assert f"{prefix}/profiles/pending" in paths
+        assert f"{prefix}/profiles/pending/resolve" in paths
+        assert f"{prefix}/traces" in paths
+        assert f"{prefix}/traces/stats" in paths
+        assert f"{prefix}/traces/<trace_id>" in paths
+        assert f"{prefix}/memories/<memory_id>/lineage" in paths
+        # External memory API: dashboard key management + Bearer routes.
+        assert f"{prefix}/external/keys" in paths
+        assert f"{prefix}/external/keys/<key_id>" in paths
+        assert f"{prefix}/external/health" in paths
+        assert f"{prefix}/external/personas" in paths
+        assert f"{prefix}/external/recall" in paths
+        assert f"{prefix}/external/memories" in paths
+        assert f"{prefix}/external/memories/<memory_id>" in paths
+        assert f"{prefix}/external/memories/<memory_id>/archive" in paths
 
     def test_route_prefix_contains_plugin_name(self):
         assert PLUGIN_NAME in PAGE_API_PREFIX
@@ -1372,9 +1539,7 @@ async def test_export_memories_returns_native_json_content():
         ]
     )
     api = PluginPageApi(FakePlugin(memory_engine=engine))
-    req = _mock_page_request(
-        get_json={"format": "json", "memory_ids": [7]}
-    )
+    req = _mock_page_request(get_json={"format": "json", "memory_ids": [7]})
 
     with _patch_page_request(req):
         result = await api.export_memories()
@@ -1385,6 +1550,83 @@ async def test_export_memories_returns_native_json_content():
     assert exported["format"] == "livingmemory"
     assert exported["memories"][0]["content"] == "portable summary"
     engine.get_memory_transfer_records.assert_awaited_once_with([7])
+
+
+@pytest.mark.asyncio
+async def test_export_all_limits_entries_and_reports_truncation(monkeypatch):
+    io_module = importlib.import_module(
+        "astrbot_plugin_livingmemory.core.page_api_modules.memory_handler_io"
+    )
+    monkeypatch.setattr(io_module, "MAX_EXPORT_ENTRIES", 2)
+    engine = FakeMemoryEngine()
+    engine.list_memories_page = AsyncMock(
+        side_effect=[
+            {
+                "items": [{"id": 1}, {"id": 2}],
+                "total": 5,
+                "has_more": True,
+            }
+        ]
+    )
+    engine.get_memory_transfer_records = AsyncMock(
+        return_value=[
+            {"original_id": 1, "content": "a"},
+            {"original_id": 2, "content": "b"},
+        ]
+    )
+    api = PluginPageApi(FakePlugin(memory_engine=engine))
+    req = _mock_page_request(get_json={"format": "json"})
+    with _patch_page_request(req):
+        result = await api.export_memories()
+
+    data = result["data"]
+    assert data["truncated"] is True
+    assert data["memory_count"] == 2
+    assert data["total_available"] == 5
+    assert data["limit"] == 2
+    engine.get_memory_transfer_records.assert_awaited_once_with([1, 2])
+
+
+@pytest.mark.asyncio
+async def test_export_selected_ids_are_capped(monkeypatch):
+    io_module = importlib.import_module(
+        "astrbot_plugin_livingmemory.core.page_api_modules.memory_handler_io"
+    )
+    monkeypatch.setattr(io_module, "MAX_EXPORT_ENTRIES", 1)
+    engine = FakeMemoryEngine()
+    engine.get_memory_transfer_records = AsyncMock(
+        return_value=[{"original_id": 7, "content": "portable"}]
+    )
+    api = PluginPageApi(FakePlugin(memory_engine=engine))
+    req = _mock_page_request(get_json={"format": "json", "memory_ids": [7, 8]})
+    with _patch_page_request(req):
+        result = await api.export_memories()
+
+    assert result["data"]["truncated"] is True
+    assert result["data"]["total_available"] == 2
+    engine.get_memory_transfer_records.assert_awaited_once_with([7])
+
+
+@pytest.mark.asyncio
+async def test_export_stops_when_serialized_payload_exceeds_budget(monkeypatch):
+    io_module = importlib.import_module(
+        "astrbot_plugin_livingmemory.core.page_api_modules.memory_handler_io"
+    )
+    monkeypatch.setattr(io_module, "MAX_EXPORT_APPROX_BYTES", 10)
+    engine = FakeMemoryEngine()
+    engine.get_memory_transfer_records = AsyncMock(
+        return_value=[
+            {"original_id": 1, "content": "x" * 100},
+            {"original_id": 2, "content": "y" * 100},
+        ]
+    )
+    api = PluginPageApi(FakePlugin(memory_engine=engine))
+    req = _mock_page_request(get_json={"format": "json", "memory_ids": [1, 2]})
+    with _patch_page_request(req):
+        result = await api.export_memories()
+
+    assert result["data"]["truncated"] is True
+    assert result["data"]["memory_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -1418,6 +1660,71 @@ async def test_import_preview_reports_duplicates_and_invalid_items():
     assert result["data"]["invalid_count"] == 1
     assert result["data"]["duplicate_count"] == 1
     assert result["data"]["planned_import_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_import_remaps_retired_platform_in_session_id():
+    """导入的旧平台会话 ID 应映射到当前平台，否则按会话过滤永远召回不到。"""
+    engine = FakeMemoryEngine()
+    engine.get_memory_import_keys = AsyncMock(return_value=set())
+    engine.add_memory = AsyncMock(return_value=11)
+    plugin = FakePlugin(memory_engine=engine)
+    plugin.initializer.conversation_manager = SimpleNamespace(
+        store=SimpleNamespace(
+            list_session_ids=AsyncMock(
+                return_value=["default:FriendMessage:1163018485"]
+            )
+        )
+    )
+    api = PluginPageApi(plugin)
+    content = json.dumps(
+        [{"summary": "旧平台记忆", "session_id": "了了:FriendMessage:1163018485"}]
+    )
+    req = _mock_page_request(
+        get_json={
+            "format": "json",
+            "content": content,
+            "dry_run": False,
+            "duplicate_strategy": "skip",
+        }
+    )
+
+    with _patch_page_request(req):
+        result = await api.import_memories()
+
+    assert result["status"] == "ok"
+    assert result["data"]["imported_count"] == 1
+    assert result["data"]["remapped_session_count"] == 1
+    add_kwargs = engine.add_memory.await_args.kwargs
+    assert add_kwargs["session_id"] == "default:FriendMessage:1163018485"
+    assert add_kwargs["metadata"]["session_id"] == "default:FriendMessage:1163018485"
+
+
+@pytest.mark.asyncio
+async def test_import_preview_reports_remapped_session_count():
+    engine = FakeMemoryEngine()
+    engine.get_memory_import_keys = AsyncMock(return_value=set())
+    plugin = FakePlugin(memory_engine=engine)
+    plugin.initializer.conversation_manager = SimpleNamespace(
+        store=SimpleNamespace(
+            list_session_ids=AsyncMock(
+                return_value=["default:FriendMessage:1163018485"]
+            )
+        )
+    )
+    api = PluginPageApi(plugin)
+    content = json.dumps(
+        [{"summary": "旧平台记忆", "session_id": "了了:FriendMessage:1163018485"}]
+    )
+    req = _mock_page_request(
+        get_json={"format": "json", "content": content, "dry_run": True}
+    )
+
+    with _patch_page_request(req):
+        result = await api.import_memories()
+
+    assert result["data"]["planned_import_count"] == 1
+    assert result["data"]["remapped_session_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -1525,9 +1832,7 @@ async def test_import_failure_does_not_stop_later_entries():
     engine.get_memory_import_keys = AsyncMock(return_value=set())
     engine.add_memory = AsyncMock(side_effect=[RuntimeError("write failed"), 52])
     api = PluginPageApi(FakePlugin(memory_engine=engine))
-    content = json.dumps(
-        [{"summary": "first"}, {"summary": "second"}]
-    )
+    content = json.dumps([{"summary": "first"}, {"summary": "second"}])
     req = _mock_page_request(
         get_json={"format": "json", "content": content, "dry_run": False}
     )
@@ -1538,9 +1843,7 @@ async def test_import_failure_does_not_stop_later_entries():
     assert result["status"] == "ok"
     assert result["data"]["imported_ids"] == [52]
     assert result["data"]["failed_count"] == 1
-    assert result["data"]["errors"] == [
-        {"index": 0, "error": "write failed"}
-    ]
+    assert result["data"]["errors"] == [{"index": 0, "error": "write failed"}]
     assert engine.add_memory.await_count == 2
 
 

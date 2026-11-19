@@ -19,11 +19,11 @@ from astrbot_plugin_livingmemory.core.plugin_initializer import PluginInitialize
 @pytest.fixture
 def mock_context():
     context = Mock()
+    context.platform_manager.get_insts.return_value = []
+    context.get_config.return_value = {"platform": []}
     context.get_provider_by_id = Mock(return_value=None)
     context.get_all_embedding_providers = Mock(return_value=[])
     context.get_using_provider = Mock(return_value=None)
-    context.get_config = Mock(return_value={"platform": []})
-    context.platform_manager.get_insts = Mock(return_value=[])
     return context
 
 
@@ -47,7 +47,10 @@ async def test_ensure_initialized_timeout(initializer):
 @pytest.mark.asyncio
 async def test_initialize_providers_with_fallback(monkeypatch, mock_context, tmp_path):
     class DummyEmbeddingProvider:
-        pass
+        provider_config = {"id": "dummy-embedding"}
+
+        def get_dim(self):
+            return 768
 
     class DummyProvider:
         pass
@@ -80,6 +83,89 @@ async def test_initialize_providers_with_fallback(monkeypatch, mock_context, tmp
     mock_context.get_using_provider_async.assert_awaited_once_with(None)
 
 
+@pytest.mark.asyncio
+async def test_initialize_providers_adopts_fallback_when_primary_missing(
+    monkeypatch, mock_context, tmp_path
+):
+    """主 Provider 与宿主默认都缺失时，初始化阶段先采用可用备用 Provider。"""
+
+    class DummyEmbeddingProvider:
+        provider_config = {"id": "dummy-embedding"}
+
+        def get_dim(self):
+            return 768
+
+    class DummyProvider:
+        pass
+
+    monkeypatch.setattr(
+        "astrbot_plugin_livingmemory.core.plugin_initializer.EmbeddingProvider",
+        DummyEmbeddingProvider,
+    )
+    monkeypatch.setattr(
+        "astrbot_plugin_livingmemory.core.plugin_initializer.Provider",
+        DummyProvider,
+    )
+
+    emb = DummyEmbeddingProvider()
+    fallback = DummyProvider()
+    mock_context.get_all_embedding_providers.return_value = [emb]
+    mock_context.get_all_providers.return_value = [fallback]
+    mock_context.get_using_provider_async = AsyncMock(return_value=None)
+    mock_context.get_provider_by_id = Mock(
+        side_effect=lambda provider_id: fallback if provider_id == "backup" else None
+    )
+
+    init = PluginInitializer(
+        mock_context,
+        ConfigManager(
+            {"provider_settings": {"llm_fallback_provider_ids": ["missing", "backup"]}}
+        ),
+        str(tmp_path),
+    )
+    await init._initialize_providers(silent=False)
+
+    assert init.llm_provider is fallback
+
+
+@pytest.mark.asyncio
+async def test_initialize_providers_keeps_failing_without_any_provider(
+    monkeypatch, mock_context, tmp_path
+):
+    class DummyEmbeddingProvider:
+        provider_config = {"id": "dummy-embedding"}
+
+        def get_dim(self):
+            return 768
+
+    class DummyProvider:
+        pass
+
+    monkeypatch.setattr(
+        "astrbot_plugin_livingmemory.core.plugin_initializer.EmbeddingProvider",
+        DummyEmbeddingProvider,
+    )
+    monkeypatch.setattr(
+        "astrbot_plugin_livingmemory.core.plugin_initializer.Provider",
+        DummyProvider,
+    )
+
+    mock_context.get_all_embedding_providers.return_value = [DummyEmbeddingProvider()]
+    mock_context.get_using_provider_async = AsyncMock(return_value=None)
+    mock_context.get_provider_by_id = Mock(return_value=None)
+
+    init = PluginInitializer(
+        mock_context,
+        ConfigManager(
+            {"provider_settings": {"llm_fallback_provider_ids": ["missing"]}}
+        ),
+        str(tmp_path),
+    )
+    await init._initialize_providers(silent=False)
+
+    assert init.llm_provider is None
+
+
 def test_check_faiss_runtime_raises_actionable_error(monkeypatch, initializer):
     result = subprocess.CompletedProcess(
         args=[],
@@ -87,9 +173,7 @@ def test_check_faiss_runtime_raises_actionable_error(monkeypatch, initializer):
         stdout="",
         stderr="Illegal instruction",
     )
-    monkeypatch.setattr(
-        faiss_mod.subprocess, "run", Mock(return_value=result)
-    )
+    monkeypatch.setattr(faiss_mod.subprocess, "run", Mock(return_value=result))
 
     with pytest.raises(InitializationError, match="CPU 或运行环境可能不兼容"):
         initializer._check_faiss_runtime()
@@ -101,15 +185,12 @@ def test_check_faiss_runtime_reports_binding_mismatch(monkeypatch, initializer):
         returncode=1,
         stdout="",
         stderr=(
-            "NameError: name 'SuperKMeans' is not defined. "
-            "Did you mean: 'SuperKmeans'?"
+            "NameError: name 'SuperKMeans' is not defined. Did you mean: 'SuperKmeans'?"
         ),
     )
     run = Mock(return_value=result)
     monkeypatch.setattr(faiss_mod.subprocess, "run", run)
-    monkeypatch.setattr(
-        faiss_mod.metadata, "version", Mock(return_value="1.14.2")
-    )
+    monkeypatch.setattr(faiss_mod.metadata, "version", Mock(return_value="1.14.2"))
 
     with pytest.raises(InitializationError) as exc_info:
         initializer._check_faiss_runtime()
@@ -230,71 +311,20 @@ async def test_startup_index_rebuild_runs_in_background(initializer):
 
 
 @pytest.mark.asyncio
-async def test_index_maintenance_reconciles_concurrent_writes_once(initializer):
-    inconsistent = SimpleNamespace(
-        is_consistent=False,
-        needs_rebuild=True,
-        reason="BM25索引缺失1条文档",
-    )
-    consistent = SimpleNamespace(
-        is_consistent=True,
-        needs_rebuild=False,
-        reason="索引状态正常",
-    )
-    rebuild_indexes = AsyncMock(
-        side_effect=[
-            {
-                "success": True,
-                "processed": 100,
-                "errors": 0,
-                "total": 100,
-                "partial": False,
-                "message": "first pass",
-            },
-            {
-                "success": True,
-                "processed": 1,
-                "errors": 0,
-                "total": 101,
-                "partial": False,
-                "message": "reconciled",
-            },
-        ]
-    )
-    initializer.index_validator = SimpleNamespace(
-        rebuild_indexes=rebuild_indexes,
-        check_consistency=AsyncMock(side_effect=[inconsistent, consistent]),
-    )
-    initializer.memory_engine = SimpleNamespace(index_maintenance_status={})
-
-    await initializer._run_scheduled_index_rebuild("repair", 100)
-
-    assert rebuild_indexes.await_count == 2
-    assert initializer.index_maintenance_status["state"] == "ready"
-    assert "reconciliation" in initializer.index_maintenance_status["result"]
-
-
-@pytest.mark.asyncio
 async def test_provider_change_rebuilds_document_and_graph_indexes(initializer):
-    consistent = SimpleNamespace(
-        is_consistent=True,
-        needs_rebuild=False,
-        reason="索引状态正常",
-        documents_count=3,
+    rebuild_indexes = AsyncMock(
+        return_value={
+            "success": True,
+            "processed": 3,
+            "errors": 0,
+            "total": 3,
+            "partial": False,
+            "message": "done",
+        }
     )
     initializer.index_validator = SimpleNamespace(
         provider_fingerprint_changed=AsyncMock(return_value=True),
-        check_consistency=AsyncMock(return_value=consistent),
-        rebuild_indexes=AsyncMock(
-            return_value={
-                "success": True,
-                "processed": 3,
-                "errors": 0,
-                "total": 3,
-                "partial": False,
-                "message": "done",
-            }
-        ),
+        rebuild_indexes=rebuild_indexes,
     )
     initializer.memory_engine = SimpleNamespace(
         index_maintenance_status={},
@@ -303,6 +333,7 @@ async def test_provider_change_rebuilds_document_and_graph_indexes(initializer):
 
     await initializer._run_index_maintenance()
 
+    assert rebuild_indexes.await_args.kwargs["force_full_vector"] is True
     initializer.memory_engine.rebuild_graph_index.assert_awaited_once()
     assert initializer.index_maintenance_status["state"] == "ready"
     assert initializer.index_maintenance_status["result"]["graph_rebuild"] == {
@@ -353,7 +384,10 @@ async def test_complete_initialization_wires_graph_db_and_engine_config(
     created_vec_dbs = []
 
     class DummyEmbeddingProvider:
-        pass
+        provider_config = {"id": "dummy-embedding"}
+
+        def get_dim(self):
+            return 768
 
     class DummyProvider:
         pass
@@ -388,14 +422,6 @@ async def test_complete_initialization_wires_graph_db_and_engine_config(
             self.llm_provider = llm_provider
             self.config = config or {}
             self.text_processor = Mock(async_init=AsyncMock())
-
-        @__import__("contextlib").asynccontextmanager
-        async def _write_transaction(self):
-            # IdentityStore协调接口要求；业务初始化断言保持不变。
-            yield None
-
-        def _invalidate_search_cache(self):
-            return None
 
         async def initialize(self):
             return None
@@ -437,7 +463,7 @@ async def test_complete_initialization_wires_graph_db_and_engine_config(
         DummyEmbeddingProvider,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.Provider",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.Provider",
         DummyProvider,
     )
     monkeypatch.setattr(
@@ -445,31 +471,31 @@ async def test_complete_initialization_wires_graph_db_and_engine_config(
         FakeFaissVecDB,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.DBMigration",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.DBMigration",
         FakeDBMigration,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.MemoryEngine",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.MemoryEngine",
         FakeMemoryEngine,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.ConversationStore",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.ConversationStore",
         FakeConversationStore,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.ConversationManager",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.ConversationManager",
         FakeConversationManager,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.MemoryProcessor",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.MemoryProcessor",
         FakeMemoryProcessor,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.IndexValidator",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.IndexValidator",
         FakeIndexValidator,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.DecayScheduler",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.DecayScheduler",
         FakeDecayScheduler,
     )
 
@@ -499,7 +525,6 @@ async def test_complete_initialization_wires_graph_db_and_engine_config(
     )
     init.embedding_provider = DummyEmbeddingProvider()
     init.llm_provider = DummyProvider()
-    init._check_and_fix_dimension_mismatch = AsyncMock()
     init._repair_message_counts = AsyncMock()
     init._auto_rebuild_index_if_needed = AsyncMock()
 
@@ -530,7 +555,10 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
     created_vec_dbs = []
 
     class DummyEmbeddingProvider:
-        pass
+        provider_config = {"id": "dummy-embedding"}
+
+        def get_dim(self):
+            return 768
 
     class DummyProvider:
         pass
@@ -565,14 +593,6 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
             self.llm_provider = llm_provider
             self.config = config or {}
             self.text_processor = Mock(async_init=AsyncMock())
-
-        @__import__("contextlib").asynccontextmanager
-        async def _write_transaction(self):
-            # IdentityStore协调接口要求；真实事务由OneID集成测试覆盖。
-            yield None
-
-        def _invalidate_search_cache(self):
-            return None
 
         async def initialize(self):
             return None
@@ -613,7 +633,7 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
         DummyEmbeddingProvider,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.Provider",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.Provider",
         DummyProvider,
     )
     monkeypatch.setattr(
@@ -621,31 +641,31 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
         FakeFaissVecDB,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.DBMigration",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.DBMigration",
         FakeDBMigration,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.MemoryEngine",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.MemoryEngine",
         FakeMemoryEngine,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.ConversationStore",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.ConversationStore",
         FakeConversationStore,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.ConversationManager",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.ConversationManager",
         FakeConversationManager,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.MemoryProcessor",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.MemoryProcessor",
         FakeMemoryProcessor,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.IndexValidator",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.IndexValidator",
         FakeIndexValidator,
     )
     monkeypatch.setattr(
-        "astrbot_plugin_livingmemory.core.plugin_initializer_finalize.DecayScheduler",
+        "astrbot_plugin_livingmemory.core.plugin_initializer.DecayScheduler",
         FakeDecayScheduler,
     )
 
@@ -663,7 +683,6 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
     )
     init.embedding_provider = DummyEmbeddingProvider()
     init.llm_provider = DummyProvider()
-    init._check_and_fix_dimension_mismatch = AsyncMock()
     init._repair_message_counts = AsyncMock()
     init._auto_rebuild_index_if_needed = AsyncMock()
 
@@ -673,7 +692,7 @@ async def test_complete_initialization_skips_graph_db_when_disabled(
     assert init.graph_db is None
     assert init.memory_engine.graph_vector_db is None
     assert init.memory_engine.config["graph_memory_enabled"] is False
-    init._check_and_fix_dimension_mismatch.assert_awaited_once()
+    assert init._graph_index_requires_rebuild is False
 
 
 @pytest.mark.asyncio
@@ -785,3 +804,75 @@ async def test_teardown_partial_init_closes_orphan_graph_db(initializer):
     db.close.assert_awaited_once()
     assert initializer.graph_db is None
     assert initializer.db is None
+
+
+class _DimProvider:
+    """Minimal embedding provider stub exposing only the dimension."""
+
+    def __init__(self, dimension: int):
+        self._dimension = dimension
+
+    def get_dim(self) -> int:
+        return self._dimension
+
+
+@pytest.mark.asyncio
+async def test_open_faiss_db_constructs_off_event_loop(
+    monkeypatch, initializer, tmp_path
+):
+    """索引整文件读取/数据库构造必须在线程池执行，不能阻塞事件循环。"""
+    created = []
+
+    class FakeFaissVecDB:
+        def __init__(self, doc_path, index_path, embedding_provider):
+            created.append((doc_path, index_path))
+            self.embedding_storage = SimpleNamespace(index=None)
+
+        async def initialize(self):
+            return None
+
+    calls = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func, *args, **kwargs):
+        calls.append(func)
+        return await real_to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(faiss_mod.asyncio, "to_thread", spy_to_thread)
+    initializer.embedding_provider = _DimProvider(768)
+
+    vec_db, index_rebuilt = await initializer._open_faiss_db(
+        FakeFaissVecDB, tmp_path / "docs.db", tmp_path / "livingmemory.index"
+    )
+
+    assert isinstance(vec_db, FakeFaissVecDB)
+    assert index_rebuilt is False
+    assert len(created) == 1
+    assert calls == [FakeFaissVecDB]
+
+
+@pytest.mark.asyncio
+async def test_open_faiss_db_rebuilds_on_dimension_mismatch(initializer, tmp_path):
+    """索引维度与当前 Provider 不一致时删除旧文件并用空索引重建。"""
+    index_path = tmp_path / "livingmemory.index"
+    index_path.write_bytes(b"stale-index")
+    created = []
+
+    class FakeFaissVecDB:
+        def __init__(self, doc_path, index_path_arg, embedding_provider):
+            self.embedding_storage = SimpleNamespace(index=SimpleNamespace(d=4))
+            created.append(self)
+
+        async def initialize(self):
+            return None
+
+    initializer.embedding_provider = _DimProvider(8)
+
+    vec_db, index_rebuilt = await initializer._open_faiss_db(
+        FakeFaissVecDB, tmp_path / "docs.db", index_path
+    )
+
+    assert isinstance(vec_db, FakeFaissVecDB)
+    assert index_rebuilt is True
+    assert len(created) == 2
+    assert not index_path.exists()

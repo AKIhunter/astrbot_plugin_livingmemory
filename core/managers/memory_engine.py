@@ -1,18 +1,13 @@
-# one_id 投影与访问检查统一由 MemoryEngine 提供。
 """
 统一记忆引擎 - MemoryEngine
 提供统一的记忆管理接口,整合所有底层组件
 """
 
-from functools import partial
-from ..retrieval.vector_search import retrieve_documents
-
 import asyncio
-from functools import partial
-from ..retrieval.vector_search import retrieve_documents
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -26,8 +21,11 @@ from ...storage.schema import (
     DB_VERSION_SCHEMA_STATEMENTS,
     DOCUMENTS_DOC_ID_INDEX_STATEMENT,
     DOCUMENTS_INDEX_STATEMENTS,
+    EXTERNAL_API_SCHEMA_STATEMENTS,
     MIGRATION_STATUS_SCHEMA_STATEMENTS,
+    PROFILE_SCHEMA_STATEMENTS,
 )
+from ...storage.sqlite_connection import open_connection
 from ..managers.atom_lifecycle_manager import AtomLifecycleManager
 from ..managers.graph_memory_manager import GraphMemoryManager
 from ..processors.graph_extractor import GraphExtractor
@@ -40,21 +38,24 @@ from ..retrieval.graph_retriever import GraphRetriever
 from ..retrieval.graph_vector_retriever import GraphVectorRetriever
 from ..retrieval.hybrid_retriever import HybridResult, HybridRetriever
 from ..retrieval.memory_index_writer import MemoryIndexWriter
+from ..retrieval.recall_trace import TRACE_DIR_NAME, RecallTraceRecorder
 from ..retrieval.rrf_fusion import RRFFusion
 from ..retrieval.vector_retriever import VectorRetriever
+from ..retrieval.vector_search import retrieve_documents
 from .adapter_migrator import AdapterMigrator
-from .memory_engine_batch import MemoryEngineBatchMixin
 from .memory_engine_agentic import MemoryEngineAgenticMixin
+from .memory_engine_batch import MemoryEngineBatchMixin
 from .memory_engine_crud import MemoryEngineCrudMixin
-from .memory_engine_write_ops import MemoryEngineWriteOpsMixin
-from .memory_engine_identity import MemoryEngineIdentityMixin
+from .memory_engine_recall import MemoryEngineRecallMixin
+from .memory_engine_stats import MemoryEngineStatsMixin
+from .profile_manager import ProfileManager
 
 
 class MemoryEngine(
-    MemoryEngineIdentityMixin,
-    MemoryEngineWriteOpsMixin,
+    MemoryEngineRecallMixin,
     MemoryEngineCrudMixin,
     MemoryEngineBatchMixin,
+    MemoryEngineStatsMixin,
     MemoryEngineAgenticMixin,
 ):
     """
@@ -147,6 +148,13 @@ class MemoryEngine(
         # 后台任务跟踪
         self._pending_tasks: set[asyncio.Task] = set()
 
+        # 旧会话运行时迁移（unified_msg_origin 化）：进程内缓存，避免已迁移用户
+        # 每次召回都创建后台任务、查 migration_status 或打 INFO 日志。
+        self._runtime_migration_finished = False
+        self._runtime_migration_flag_loaded = False
+        self._runtime_migration_checked_sessions: set[str] = set()
+        self._runtime_migration_inflight: set[str] = set()
+
         # 初始化组件(在initialize中完成)
         self.text_processor = None
         self.bm25_retriever = None
@@ -163,6 +171,7 @@ class MemoryEngine(
         self.atom_store = None
         self.atom_lifecycle_manager = None
         self.atom_retriever = None
+        self.profile_manager: ProfileManager | None = None
         self.db_connection = None
         self._db_write_lock = asyncio.Lock()
         self._search_cache_enabled = bool(self.config.get("search_cache_enabled", True))
@@ -185,21 +194,32 @@ class MemoryEngine(
             "message": "",
         }
 
+        # 请求级召回追踪：默认只保留内存环形缓冲，JSONL 落盘需显式开启。
+        # 关闭时 search_memories 只读一次 recorder.enabled，不构造 trace 对象。
+        self.trace_recorder = RecallTraceRecorder(
+            self.config.get("trace_settings"),
+            trace_dir=Path(db_path).parent / TRACE_DIR_NAME,
+        )
+
     async def initialize(self):
-        """
-        异步初始化引擎
-
-        创建数据库表、初始化所有检索器组件
-        """
-        # 1. 连接数据库
-        self.db_connection = await aiosqlite.connect(self.db_path)
-        self.db_connection.row_factory = aiosqlite.Row
-        await self.db_connection.execute("PRAGMA journal_mode = WAL")
-        await self.db_connection.execute("PRAGMA busy_timeout = 10000")
-
-        # 2. 创建表结构
+        """初始化引擎：打开数据库、建表、迁移归属、装配文档路与图谱路组件。"""
+        await self._open_database()
         await self._create_tables()
+        self.profile_manager = ProfileManager(self, self.config)
+        await self._migrate_adapter_ownership()
+        await self._init_document_route()
+        if self.graph_enabled and self.graph_vector_db is not None:
+            await self._init_graph_route()
 
+    async def _open_database(self) -> None:
+        """打开主连接并应用进程级 journal 策略与忙等超时。"""
+        self.db_connection = await open_connection(
+            self.db_path, apply_journal_mode=True
+        )
+        self.db_connection.row_factory = aiosqlite.Row
+
+    async def _migrate_adapter_ownership(self) -> None:
+        """为历史记忆补写适配器归属。"""
         self.adapter_migrator = AdapterMigrator(
             self.db_path,
             self.config.get("graph_document_path"),
@@ -207,24 +227,21 @@ class MemoryEngine(
         )
         await self.adapter_migrator.migrate()
 
-        # 3. 初始化文本处理器
+    async def _init_document_route(self) -> None:
+        """装配文本处理、BM25、向量、混合检索与写侧索引维护器。"""
         stopwords_path = self.config.get("stopwords_path")
-        self.text_processor = TextProcessor(stopwords_path)
+        self.text_processor = TextProcessor(
+            stopwords_path,
+            tokenizer=str(self.config.get("tokenizer", "jieba")),
+        )
 
-        # 4. 初始化RRF融合器
-        rrf_k = self.config.get("rrf_k", 60)
-        self.rrf_fusion = RRFFusion(k=rrf_k)
+        self.rrf_fusion = RRFFusion(k=self.config.get("rrf_k", 60))
 
-        # 5. 初始化BM25检索器
         self.bm25_retriever = BM25Retriever(
-            self.db_path, self.text_processor, self.config
+            self.db_path, self.text_processor, self.config, cache_reads=True
         )
         await self.bm25_retriever.initialize()
-
-        # 6. 初始化向量检索器
         self.vector_retriever = VectorRetriever(self.faiss_db, self.config)
-
-        # 7. 初始化混合检索器（只负责查询融合）与写侧索引维护器
         self.hybrid_retriever = HybridRetriever(
             self.bm25_retriever,
             self.vector_retriever,
@@ -233,51 +250,56 @@ class MemoryEngine(
             rerank_provider_resolver=self.rerank_provider_resolver,
         )
         self.index_writer = MemoryIndexWriter(
-            self.bm25_retriever, self.vector_retriever
+            self.bm25_retriever, self.vector_retriever, self._write_transaction
         )
 
-        if self.graph_enabled and self.graph_vector_db is not None:
-            self.graph_store = GraphStore(self.db_path, cache_reads=True)
-            await self.graph_store.initialize()
+    async def _init_graph_route(self) -> None:
+        """装配图谱存储、原子生命周期与双路检索。"""
+        self.graph_store = GraphStore(self.db_path, cache_reads=True)
+        await self.graph_store.initialize()
 
-            self.atom_store = AtomStore(self.db_path, self.config)
-            await self.atom_store.initialize()
+        self.atom_store = AtomStore(
+            self.db_path,
+            cache_reads=True,
+            text_processor=self.text_processor,
+        )
+        await self.atom_store.initialize()
 
-            if self.atom_enabled:
-                self.atom_lifecycle_manager = AtomLifecycleManager(
-                    self.atom_store, self.config
-                )
-                self.atom_retriever = AtomRetriever(self.atom_store, self.config)
-                await self.atom_lifecycle_manager.start()
+        if self.atom_enabled:
+            self.atom_lifecycle_manager = AtomLifecycleManager(
+                self.atom_store, self.config
+            )
+            self.atom_retriever = AtomRetriever(self.atom_store, self.config)
+            await self.atom_lifecycle_manager.start()
 
-            self.graph_extractor = GraphExtractor(self.config)
-            self.graph_keyword_retriever = GraphKeywordRetriever(
-                self.graph_store,
-                self.text_processor,
-                self.config,
-            )
-            self.graph_vector_retriever = GraphVectorRetriever(
-                self.graph_vector_db,
-                self.config,
-            )
-            self.graph_retriever = GraphRetriever(
-                self.graph_keyword_retriever,
-                self.graph_vector_retriever,
-                self.rrf_fusion,
-                self.config,
-            )
-            self.graph_memory_manager = GraphMemoryManager(
-                self.graph_store,
-                self.graph_vector_retriever,
-                self.graph_extractor,
-            )
-            self.dual_route_retriever = DualRouteRetriever(
-                self.hybrid_retriever,
-                self.graph_retriever,
-                self.get_memory,
-                self.config,
-                memory_batch_loader=partial(retrieve_documents, self.faiss_db),
-            )
+        self.graph_extractor = GraphExtractor(self.config)
+        self.graph_keyword_retriever = GraphKeywordRetriever(
+            self.graph_store,
+            self.text_processor,
+            self.config,
+        )
+        self.graph_vector_retriever = GraphVectorRetriever(
+            self.graph_vector_db,
+            self.config,
+        )
+        self.graph_retriever = GraphRetriever(
+            self.graph_keyword_retriever,
+            self.graph_vector_retriever,
+            self.rrf_fusion,
+            self.config,
+        )
+        self.graph_memory_manager = GraphMemoryManager(
+            self.graph_store,
+            self.graph_vector_retriever,
+            self.graph_extractor,
+        )
+        self.dual_route_retriever = DualRouteRetriever(
+            self.hybrid_retriever,
+            self.graph_retriever,
+            self.get_memory,
+            self.config,
+            memory_batch_loader=partial(retrieve_documents, self.faiss_db),
+        )
 
     async def close(self):
         """关闭数据库连接和清理资源"""
@@ -297,10 +319,20 @@ class MemoryEngine(
             if self.db_connection.in_transaction:
                 await self.db_connection.rollback()
             await self.db_connection.close()
+        if self.trace_recorder is not None:
+            await self.trace_recorder.flush_persist()
         if self.graph_store is not None:
             await self.graph_store.close()
+        await self._close_read_connections()
         if self.graph_vector_db is not None:
             await self.graph_vector_db.close()
+
+    async def _close_read_connections(self) -> None:
+        """Close reusable retrieval read connections (test doubles are skipped)."""
+        for component in (self.atom_store, self.bm25_retriever):
+            close = getattr(component, "close", None)
+            if close is not None and asyncio.iscoroutinefunction(close):
+                await close()
 
     @asynccontextmanager
     async def _write_transaction(self):
@@ -414,6 +446,8 @@ class MemoryEngine(
             for statement in DOCUMENTS_INDEX_STATEMENTS:
                 await connection.execute(statement)
             await connection.execute(DOCUMENTS_DOC_ID_INDEX_STATEMENT)
+            for statement in PROFILE_SCHEMA_STATEMENTS:
+                await connection.execute(statement)
 
             await connection.execute("""
             CREATE TABLE IF NOT EXISTS memory_sources (
@@ -426,6 +460,8 @@ class MemoryEngine(
 
             # 版本管理 / 迁移状态表：与 DBMigration、IndexValidator 共用同一份 DDL
             for statement in DB_VERSION_SCHEMA_STATEMENTS:
+                await connection.execute(statement)
+            for statement in EXTERNAL_API_SCHEMA_STATEMENTS:
                 await connection.execute(statement)
             for statement in MIGRATION_STATUS_SCHEMA_STATEMENTS:
                 await connection.execute(statement)

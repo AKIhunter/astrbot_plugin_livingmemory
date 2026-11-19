@@ -15,7 +15,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  backend:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -26,7 +26,7 @@ jobs:
           repository: AstrBotDevs/AstrBot
           # 固定到本插件测试套件验证过的上游提交，避免上游 master 变动导致
           # 同一 commit 的 CI 结果不可复现。升级时先本地跑全量测试再更新此 sha。
-          ref: a6265fa6c9471d499574c119edeba54a125db314
+          ref: 61335414433db721b3f7ecc93f90deafe0a59d78
           path: AstrBot
 
       - name: Checkout LivingMemory
@@ -44,6 +44,7 @@ jobs:
             AstrBot/data/plugins/astrbot_plugin_livingmemory/requirements.txt
             AstrBot/data/plugins/astrbot_plugin_livingmemory/requirements-dev.txt
 
+      # dashboard 资产检查用例需要 node；缺失时该用例会跳过，保持覆盖率不降。
       - name: Set up Node.js
         uses: actions/setup-node@v6
         with:
@@ -60,18 +61,57 @@ jobs:
         working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
         run: npm ci
 
-      - name: Run test suite
+      - name: Lint and format check
         working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
-        run: python -m pytest -q
+        run: |
+          python -m ruff check .
+          python -m ruff format --check .
+
+      - name: Run test suite with coverage
+        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
+        run: python -m coverage run -m pytest -q
+
+      - name: Check coverage threshold
+        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
+        run: |
+          python -m coverage report --fail-under=84
+          python -m coverage xml
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: AstrBot/data/plugins/astrbot_plugin_livingmemory/coverage.xml
+          if-no-files-found: error
+
+      # 召回排序/相关性门槛的离线回归门禁：合成数据 + 确定性 embedding，
+      # 无网络、无 API 费用，基线见 tests/eval/baseline.json。
+      - name: Run offline recall quality evaluation
+        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
+        run: python -m pytest -q -m eval
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout LivingMemory
+        uses: actions/checkout@v5
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
 
       - name: Run frontend tests
-        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
         run: npm run test:frontend
 
-      - name: Check generated dashboard
-        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
-        run: npm run check:dashboard
+      - name: Check dashboard bundles
+        run: node scripts/build_dashboard.mjs --check
 
       - name: Build documentation
-        working-directory: AstrBot/data/plugins/astrbot_plugin_livingmemory
         run: npm run docs:build

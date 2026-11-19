@@ -23,6 +23,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.repository == 'lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout

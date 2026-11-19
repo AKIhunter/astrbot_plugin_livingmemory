@@ -1,12 +1,9 @@
-# one_id 核心门面保留旧接口，并接入真实事件的受限自动申请。
 """
 main.py - LivingMemory 插件主文件
 负责插件注册、初始化和生命周期管理
 """
 
-from .core.memory_scope import adapter_access
 import asyncio
-from .core.memory_scope import adapter_access
 import re
 from collections.abc import AsyncGenerator
 from importlib import metadata as importlib_metadata
@@ -24,8 +21,8 @@ from .core.event_handler import EventHandler
 from .core.i18n_backend import init as i18n_init
 from .core.i18n_backend import t
 from .core.managers.backup_manager import BackupManager
+from .core.memory_scope import adapter_access
 from .core.page_api import PluginPageApi
-from .core.unified_context import UnifiedContextService
 from .core.passive_group_capture import (
     PassiveGroupCaptureFilter,
     get_active_plugin,
@@ -40,6 +37,7 @@ from .core.tools import (
     MemoryMemorizeTool,
     MemoryReadTool,
     MemorySearchTool,
+    UpdateUserProfileTool,
 )
 
 _MIN_ASTRBOT_VERSION = "4.24.2"
@@ -130,8 +128,8 @@ class LivingMemoryPlugin(Star):
         self._component_init_lock = asyncio.Lock()
         self._llm_tools_registered = False
         self._terminating = False
+        self._external_api_server = None
 
-        self.unified_context = UnifiedContextService(self)
         self.page_api = PluginPageApi(self)
         self.page_api.register_routes()
         set_active_plugin(self)
@@ -139,295 +137,35 @@ class LivingMemoryPlugin(Star):
         # 启动非阻塞的初始化任务
         self._create_tracked_task(self._initialize_plugin())
 
-    async def search_context(
-        self, query: str, *, caller: str, purpose: str,
-        persona_id: str, session_id: str = "",
-    ) -> dict:
-        """授权插件的统一只读检索入口；不得直接暴露给模型或匿名请求。"""
-        return await self.unified_context.search(
-            query, caller=caller, purpose=purpose,
-            persona_id=persona_id, session_id=session_id,
-        )
-
-    async def resolve_identity_context(self, event, persona_id: str = "") -> dict:
-        """阶段 1 统一身份解析入口：事件 → 人物 + 来源账号 + 场景 + 受众。"""
-        from .core.identity import build_identity_context
-
-        return await build_identity_context(
-            self.config_manager, event,
-            getattr(self.initializer, "identity_store", None),
-            persona_id=persona_id,
-        )
-
-    async def search_memories_for_event(
-        self, query: str, event, *, persona_id: str = "", k: int = 4,
-    ) -> list:
-        """供 at_guard/从绫复用的稳定检索入口，避免各自拼接范围。"""
-        identity = await self.resolve_identity_context(event, persona_id=persona_id)
-        engine = getattr(self.initializer, "memory_engine", None)
-        if engine is None:
-            return []
-        with adapter_access(self.config_manager, event):
-            results = await engine.search_memories_for_identity(
-                query, identity=identity, persona_id=persona_id or None, k=k,
-            )
-            return await engine.validate_identity_results(results)
-
-    # ---------------------------------------------------------- 绑定修正（阶段 1）
-    async def validate_identity_results(self, results: list) -> list:
-        """已接入插件在最终注入/发送前复核；旧快照不代表当前授权。"""
-        return await self.initializer.memory_engine.validate_identity_results(results)
-
-    async def project_identity(self, **kwargs) -> dict:
-        return await self.initializer.memory_engine.project_identity(**kwargs)
-
-    async def submit_identity_application(self, **kwargs) -> dict:
-        """可信 Python 调用方提交手动申请；操作者由调用方认证，不向模型暴露。"""
-        if kwargs.get("source", "manual") != "manual":
-            raise ValueError("自动申请必须使用实际事件入口")
-        return await self.initializer.identity_store.submit_application(**kwargs)
-
-    async def submit_identity_application_for_event(
-        self, event, *, platform: str, account_id: str, evidence_ref: str,
-        idempotency_key: str, evidence_type: str = "self_declaration",
-    ) -> dict:
-        from .core.identity import is_synthetic_memory_event
-        identity = await self.resolve_identity_context(event)
-        if is_synthetic_memory_event(event):
-            raise ValueError("合成事件不能生成自动申请")
-        account = identity["source_account"]
-        return await self.initializer.identity_store.submit_application(
-            one_id=identity["one_id"], platform=platform, account_id=account_id,
-            operator="event:" + account, idempotency_key=idempotency_key, source="auto",
-            source_account=account,
-            evidence={"type": evidence_type, "ref": evidence_ref, "actor_account": account},
-        )
-
-    async def review_identity_application(self, application_id: str, **kwargs) -> dict:
-        return await self.initializer.identity_store.review_application(application_id, **kwargs)
-
-    async def preview_identity_change(self, **kwargs) -> dict:
-        return await self.initializer.memory_engine.preview_identity_change(**kwargs)
-
-    async def unlink_identity_account(self, **kwargs) -> dict:
-        return await self.initializer.identity_store.unlink_account(**kwargs)
-
-    async def preview_binding_change(
-        self, *, source_account: str = "", person_id: str = "", sample_limit: int = 10,
-    ) -> dict:
-        """变更预览：影响条数、涉及场景、前 N 条样本。只读，不落库。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            return {"total": 0, "by_audience": {}, "memory_ids": [], "samples": []}
-        return await store.preview_impact(
-            source_account=source_account, person_id=person_id, sample_limit=sample_limit,
-        )
-
-    async def apply_binding_change(
-        self,
-        *,
-        person_id: str,
-        platform: str,
-        account_id: str,
-        display_name: str = "",
-        source: str = "manual",
-        evidence_type: str = "",
-        evidence_ref: str = "",
-        operator: str = "",
-        reviewer: str = "",
-        note: str = "",
-        reason: str = "",
-        channel: str = "manual",
-        file_hash: str = "",
-        request_id: str = "",
-        archive_affected: bool = False,
-        expected_binding: dict | None = None,
-    ) -> dict:
-        """改绑定：版本化软失效 + 审计；不重写已有记忆。
-
-        ``archive_affected=True`` 时把该账号命中的记忆批量移入回收站（只改状态），
-        便于人工复核；默认不动记忆，避免误伤。
-        """
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        before = await store.find_active(platform, account_id)
-        preview = await store.preview_impact(source_account=f"{platform}:{account_id}")
-        archived = 0
-        engine = getattr(self.initializer, "memory_engine", None)
-        if archive_affected and engine is not None and preview.get("memory_ids"):
-            archived = await engine.archive_memories(
-                list(preview["memory_ids"]),
-                audit={
-                    "archive_reason": reason or "绑定变更",
-                    "operator": operator,
-                    "binding_request": request_id,
-                },
-            )
-        binding = await store.upsert_binding(
-            person_id=person_id, platform=platform, account_id=account_id,
-            display_name=display_name, source=source, evidence_type=evidence_type,
-            evidence_ref=evidence_ref, operator=operator, reviewer=reviewer,
-            note=note, channel=channel, reason=reason, file_hash=file_hash,
-            request_id=request_id,
-            expected_binding=expected_binding,
-        )
-        return {"before": before, "binding": binding, "preview": preview, "archived": archived}
-
-    async def rollback_binding_change(
-        self,
-        binding_id: str,
-        to_version: int,
-        *,
-        restore_memory_ids: list[int] | None = None,
-        operator: str = "",
-        reviewer: str = "",
-        reason: str = "",
-        request_id: str = "",
-    ) -> dict:
-        """回滚绑定版本，并可按需把回收站里的记忆恢复回索引。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        binding = await store.rollback_binding(
-            binding_id, to_version,
-            operator=operator, reviewer=reviewer, reason=reason, request_id=request_id,
-        )
-        restored = 0
-        engine = getattr(self.initializer, "memory_engine", None)
-        if binding is not None and engine is not None:
-            for memory_id in restore_memory_ids or []:
-                try:
-                    if await engine.restore_memory(int(memory_id)):
-                        restored += 1
-                except Exception as e:
-                    logger.warning(f"[LivingMemory] 恢复记忆 {memory_id} 失败: {e!r}")
-        return {"binding": binding, "restored": restored}
-
-    async def upload_bindings(
-        self,
-        rows: list[dict],
-        *,
-        mode: str = "merge",
-        file_hash: str = "",
-        operator: str = "",
-        reviewer: str = "",
-        reason: str = "上传关联关系",
-        request_id: str = "",
-        expected_active: list[dict] | None = None,
-    ) -> dict:
-        """上传关联关系：默认 merge；冲突行单列待人工审。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        return await store.merge_upload(
-            rows, mode=mode, file_hash=file_hash, operator=operator,
-            reviewer=reviewer, reason=reason, request_id=request_id,
-            expected_active=expected_active,
-        )
-
-    # ---------------------------------------------------------- 绑定管理（阶段 3）
-    async def list_binding_records(
-        self,
-        *,
-        person_id: str = "",
-        platform: str = "",
-        account_id: str = "",
-        status: str = "",
-        include_history: bool = False,
-    ) -> list[dict]:
-        """页面绑定列表：按人物/平台/账号/状态筛选。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            return []
-        return await store.list_bindings(
-            person_id=person_id, platform=platform, account_id=account_id,
-            status=status, include_history=include_history,
-        )
-
-    async def binding_audit_records(
-        self, *, binding_id: str = "", action: str = "", limit: int = 100, offset: int = 0
-    ) -> list[dict]:
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            return []
-        return await store.list_audit(
-            binding_id=binding_id, action=action, limit=limit, offset=offset,
-        )
-
-    async def revoke_binding_change(
-        self, binding_id: str, *, operator: str = "", reviewer: str = "",
-        reason: str = "", request_id: str = "",
-    ) -> bool:
-        """单条撤销：软失效并留审计，不删除绑定历史。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        return await store.revoke_binding(
-            binding_id, operator=operator, reviewer=reviewer,
-            reason=reason, channel="page", request_id=request_id,
-        )
-
-    async def submit_binding_candidate(self, **kwargs) -> dict:
-        """供自动识别链路投递候选；默认进入待审队列，不直接改正式绑定。"""
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        return await store.submit_candidate(**kwargs)
-
-    async def list_binding_candidates(
-        self, *, status: str = "pending", platform: str = "", person_id: str = "", limit: int = 100
-    ) -> list[dict]:
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            return []
-        return await store.list_candidates(
-            status=status, platform=platform, person_id=person_id, limit=limit,
-        )
-
-    async def review_binding_candidate(
-        self, candidate_id: str, *, approve: bool = False, reviewer: str = "",
-        reason: str = "", request_id: str = "",
-        expected_candidate: dict | None = None,
-    ) -> dict | None:
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        return await store.review_candidate(
-            candidate_id, approve=approve, reviewer=reviewer,
-            reason=reason, channel="page", request_id=request_id,
-            expected_candidate=expected_candidate,
-        )
-
-    async def get_binding_settings(self) -> dict:
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            return {"auto_approve": False, "auto_approve_reason": "", "risk_notice": ""}
-        return await store.get_settings()
-
-    async def set_binding_auto_approve(
-        self, enabled: bool, *, reason: str = "", operator: str = "",
-        reviewer: str = "", risk_ack: bool = False, request_id: str = "",
-    ) -> dict:
-        store = getattr(self.initializer, "identity_store", None)
-        if store is None:
-            raise RuntimeError("IdentityStore 未初始化")
-        return await store.set_auto_approve(
-            enabled, reason=reason, operator=operator, reviewer=reviewer,
-            risk_ack=risk_ack, channel="page", request_id=request_id,
-        )
     def _create_tracked_task(self, coro) -> asyncio.Task:
         """创建并跟踪后台任务"""
         task = asyncio.create_task(coro)
         self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        task.add_done_callback(self._on_background_task_done)
         return task
+
+    def _on_background_task_done(self, task: asyncio.Task) -> None:
+        """取回后台任务异常并记录，避免静默失败。"""
+        self._background_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.error(f"Background task failed: {exc}", exc_info=exc)
 
     async def _initialize_plugin(self):
         """初始化插件"""
         try:
             # 版本变更时自动备份数据（在任何数据库操作之前，通过线程池避免阻塞事件循环）
             await self._backup_manager.backup_if_needed_async()
+
+            # 启动时清理历史备份（版本/适配器/作用域迁移/每日备份）；失败不阻断初始化
+            try:
+                await self._backup_manager.prune_async(
+                    keep_days=self.config_manager.get("backup_settings.keep_days", 7)
+                )
+            except Exception as e:
+                logger.warning(f"[BackupManager] 备份清理失败: {e}")
 
             # 执行初始化
             success = await self.initializer.initialize()
@@ -459,9 +197,6 @@ class LivingMemoryPlugin(Star):
                 logger.error("插件初始化不完整：部分核心组件未能初始化")
                 return False
 
-            # 工具和命令共用当前绑定存储；每次请求重新解析 active 绑定。
-            self.initializer.memory_engine.identity_store = self.initializer.identity_store
-
             # 创建事件处理器（幂等）
             if not self.event_handler:
                 self.event_handler = EventHandler(
@@ -471,7 +206,6 @@ class LivingMemoryPlugin(Star):
                     memory_processor=self.initializer.memory_processor,  # type: ignore[arg-type]
                     conversation_manager=self.initializer.conversation_manager,  # type: ignore[arg-type]
                     consolidation_manager=self.initializer.consolidation_manager,
-                    identity_store=self.initializer.identity_store,
                 )
 
             # 创建命令处理器（幂等）
@@ -487,8 +221,43 @@ class LivingMemoryPlugin(Star):
                 )
 
             self._register_agent_tools_if_needed()
+            await self._ensure_external_api_server()
 
         return True
+
+    async def _ensure_external_api_server(self) -> None:
+        """Start the standalone external API listener once when it is enabled."""
+        if self._external_api_server is not None:
+            return
+        if not self.config_manager.get("external_api.enabled", False):
+            return
+        engine = self.initializer.memory_engine if self.initializer else None
+        if engine is None:
+            return
+        from .core.external_api import ExternalApiService
+        from .core.external_api_server import ExternalApiServer
+
+        data_dir = getattr(self.initializer, "data_dir", None) or "."
+        service = ExternalApiService(self.config_manager, engine, data_dir)
+        try:
+            await service.ensure_initialized()
+        except Exception as exc:
+            logger.error("[ExternalAPI] 初始化失败: %s", exc, exc_info=True)
+            return
+        server = ExternalApiServer(
+            service,
+            host=str(self.config_manager.get("external_api.listen_host", "127.0.0.1")),
+            port=int(self.config_manager.get("external_api.listen_port", 7801)),
+        )
+        if server.start():
+            self._external_api_server = server
+
+    async def _stop_external_api_server(self) -> None:
+        """Stop the external API listener if it is running."""
+        server = self._external_api_server
+        self._external_api_server = None
+        if server is not None:
+            server.stop()
 
     def _register_agent_tools_if_needed(self) -> None:
         """在核心组件就绪后注册 Agent 工具（回忆/写入）。
@@ -542,6 +311,14 @@ class LivingMemoryPlugin(Star):
         if self.config_manager.get("agent_tools.enable_forget_tool", False):
             tools.append(
                 MemoryForgetTool(
+                    context=self.context,
+                    config_manager=self.config_manager,
+                    memory_engine=self.initializer.memory_engine,
+                )
+            )
+        if self.config_manager.get("agent_tools.enable_profile_tool", False):
+            tools.append(
+                UpdateUserProfileTool(
                     context=self.context,
                     config_manager=self.config_manager,
                     memory_engine=self.initializer.memory_engine,
@@ -626,7 +403,12 @@ class LivingMemoryPlugin(Star):
         return t("command.not_ready")
 
     async def _run_command(
-        self, event: AstrMessageEvent, handler_name: str, *args, **kwargs
+        self,
+        event: AstrMessageEvent,
+        handler_name: str,
+        *args,
+        write: bool = False,
+        **kwargs,
     ) -> AsyncGenerator[MessageEventResult, None]:
         """统一命令入口：就绪检查 + 委托 command_handler。
 
@@ -637,6 +419,7 @@ class LivingMemoryPlugin(Star):
             event: 命令事件。
             handler_name: CommandHandler 上的处理方法名。
             *args: 传给处理方法的额外位置参数。
+            write: 命令是否会写入记忆，决定适配器访问作用域的写权限。
             **kwargs: 传给处理方法的额外关键字参数。
 
         Yields:
@@ -653,20 +436,15 @@ class LivingMemoryPlugin(Star):
         messages = handler(event, *args, **kwargs)
         try:
             while True:
-                with adapter_access(
-                    self.config_manager, event, write=handler_name == "handle_summarize"
-                ):
+                with adapter_access(self.config_manager, event, write=write):
                     try:
                         item = await anext(messages)
                     except StopAsyncIteration:
                         return
                 yield item
         finally:
-            with adapter_access(
-                self.config_manager, event, write=handler_name == "handle_summarize"
-            ):
+            with adapter_access(self.config_manager, event, write=write):
                 await messages.aclose()
-
 
     # ==================== 事件钩子 ====================
 
@@ -740,6 +518,24 @@ class LivingMemoryPlugin(Star):
             yield message
 
     @permission_type(PermissionType.ADMIN)
+    @lmem.command("diag")
+    async def diag(
+        self, event: AstrMessageEvent, mode: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        """[Admin] Show data diagnostics; `compact` runs VACUUM"""
+        async for message in self._run_command(event, "handle_diag", mode):
+            yield message
+
+    @permission_type(PermissionType.ADMIN)
+    @lmem.command("trace")
+    async def trace(
+        self, event: AstrMessageEvent, arg: str = ""
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        """[Admin] Inspect recall traces: `trace [n]` or `trace <id>`"""
+        async for message in self._run_command(event, "handle_trace", arg):
+            yield message
+
+    @permission_type(PermissionType.ADMIN)
     @lmem.command("search", priority=10)
     async def search(
         self, event: AstrMessageEvent, query: str, k: int = 5
@@ -791,6 +587,32 @@ class LivingMemoryPlugin(Star):
             yield message
 
     @permission_type(PermissionType.ADMIN)
+    @lmem.command("apikey")
+    async def apikey(
+        self,
+        event: AstrMessageEvent,
+        action: str = "list",
+        name: str = "",
+        mode: str = "read",
+        personas: str = "",
+        scopes: str = "",
+        rate: int = 0,
+    ) -> AsyncGenerator[MessageEventResult, None]:
+        """[Admin] Manage external memory API keys (create/list/revoke)"""
+        async for message in self._run_command(
+            event,
+            "handle_apikey",
+            action,
+            name,
+            mode,
+            personas,
+            scopes,
+            rate,
+            write=True,
+        ):
+            yield message
+
+    @permission_type(PermissionType.ADMIN)
     @lmem.command("webui")
     async def webui(
         self, event: AstrMessageEvent
@@ -806,7 +628,10 @@ class LivingMemoryPlugin(Star):
     ) -> AsyncGenerator[MessageEventResult, None]:
         """[Admin] Immediately trigger memory summarization for current session"""
         async for message in self._run_command(
-            event, "handle_summarize", message_count
+            event,
+            "handle_summarize",
+            message_count,
+            write=True,
         ):
             yield message
 
@@ -864,6 +689,9 @@ class LivingMemoryPlugin(Star):
             await asyncio.gather(*self._background_tasks, return_exceptions=True)
             self._background_tasks.clear()
 
+        # 关闭外部记忆 API 监听
+        await self._stop_external_api_server()
+
         # 停止初始化后台任务（如Provider重试）
         await self.initializer.stop_background_tasks()
 
@@ -894,8 +722,5 @@ class LivingMemoryPlugin(Star):
         if self.initializer.db:
             await self.initializer.db.close()
             logger.info("FaissVecDB 已关闭")
-
-        if getattr(self.initializer, "embedding_cache", None) is not None:
-            await self.initializer.embedding_cache.close()
 
         logger.info("LivingMemory 插件已成功停止。")

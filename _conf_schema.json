@@ -11,52 +11,6 @@
         ],
         "default": "zh"
     },
-    "audience": {
-        "invisible": true,
-        "description": "记忆受众与跨群召回",
-        "hint": "同一身份可读范围内共享低敏感记忆；不改变历史正文或标签，显式隔离限制优先。",
-        "type": "object",
-        "items": {
-            "cross_group_recall": {
-                "type": "bool",
-                "description": "允许记忆跨群召回",
-                "hint": "默认开启。低敏记忆按上限共享；2/3级还必须开启「允许敏感记忆进入群聊」。人物归属、人格和显式隔离限制始终优先。",
-                "default": true
-            },
-            "sensitive_to_group_recall": {
-                "type": "bool",
-                "description": "允许敏感记忆进入群聊",
-                "hint": "重要：默认关闭。开启后，私聊记忆及2/3级敏感记忆可在共享等级上限内进入群聊。白名单启用时来源与目的场景均需命中白名单；仅绑定账号不会扩大白名单。显式私密/隔离限制仍然优先。",
-                "default": false
-            },
-            "cross_group_max_sensitivity": {
-                "type": "int",
-                "description": "共享敏感等级上限",
-                "hint": "重要：0=公开、1=场合、2=敏感、3=极敏感；默认1，最高3。设为2/3并开启敏感开关可能将隐私带入群聊。开关关闭时，设置高上限也不授权2/3级扩展共享。",
-                "default": 1,
-                "slider": {"min": 0, "max": 3, "step": 1}
-            }
-        }
-    },
-    "unified_context": {
-        "invisible": true,
-        "description": "资料库与记忆统一检索",
-        "type": "object",
-        "items": {
-            "enabled": {
-                "type": "bool",
-                "description": "启用授权检索",
-                "hint": "默认关闭。仅明确授权的插件、用途和人格可读；公开评论不会读取主人私聊记忆。",
-                "default": false
-            },
-            "bindings_json": {
-                "type": "text",
-                "description": "检索授权列表（JSON）",
-                "hint": "每项填写 caller、purpose、persona_id、kb_ids。purpose=public_comment 时禁止 session_id；purpose=session 时必须精确填写 session_id。资料库按 UUID 授权，同名重建不继承权限。授权整库代表其中所有文档及后续更新均可用于该用途。",
-                "default": "[]"
-            }
-        }
-    },
     "access_control": {
         "invisible": true,
         "description": "记忆访问控制",
@@ -89,10 +43,9 @@
         "type": "object",
         "items": {
             "embedding_provider_id": {
-                "description": "Embedding 提供商 ID",
-                "hint": "选择 AstrBot 中已启用并测试成功的 Embedding 提供商，如 openai_embedding_1。这是提供商 ID，不是 BAAI/bge-m3 等模型名。上游 API 地址、密钥和维度先在该提供商中配置。",
+                "description": "Embedding 模型 ID",
+                "hint": "必填：AstrBot 中已启用的 Embedding Provider ID（如 openai_embedding）。留空只在 AstrBot 存在可用 Embedding Provider 时回退到第一个，可能选错模型或导致向量/图索引初始化失败，建议始终显式填写。",
                 "type": "string",
-                "_special": "select_provider_embedding",
                 "default": ""
             },
             "llm_provider_id": {
@@ -101,6 +54,23 @@
                 "type": "string",
                 "_special": "select_provider",
                 "default": ""
+            },
+            "llm_fallback_provider_ids": {
+                "description": "备用 LLM 模型列表",
+                "hint": "按顺序尝试的备用 Provider ID（JSON 数组，如 [\"openai_gpt-4o\",\"gemini-2.5-pro\"]）。主 Provider 超时、限流（429）、5xx 或鉴权失败时自动切换；解析/格式错误不切换。留空不启用回退。",
+                "type": "list",
+                "default": []
+            },
+            "llm_call_timeout_seconds": {
+                "description": "单次 LLM 调用超时（秒）",
+                "hint": "每个 Provider 单次调用的超时时间，超时后视为不可用并切换到下一个 Provider。（允许范围：5–600）",
+                "type": "int",
+                "default": 60,
+                "slider": {
+                    "min": 5,
+                    "max": 600,
+                    "step": 1
+                }
             },
             "llm_stream_mode": {
                 "description": "使用流式调用",
@@ -112,63 +82,6 @@
                     "never"
                 ],
                 "default": "auto"
-            }
-        }
-    },
-    "shared_embedding_cache": {
-        "description": "统一向量缓存",
-        "hint": "共享上面所选 Embedding 提供商的向量。支持 DashScope 文本模型、OpenAI 兼容文本模型；其他模型需填写真实模型名和输出维度。填写示例见 docs/shared-embedding-cache.md。缓存独立于记忆，只监听本机。",
-        "type": "object",
-        "items": {
-            "enabled": {
-                "description": "启用统一缓存",
-                "hint": "先在 AstrBot 添加并测试 Embedding 提供商，再在上方选择其 ID。非原生 v4 必填下方模型名和维度；保存后重载插件。已有原生 v4 配置可继续沿用。",
-                "type": "bool",
-                "default": false
-            },
-            "model_name": {
-                "description": "上游真实模型名",
-                "hint": "其他模型必填，与 AstrBot 提供商的「嵌入模型」完全一致，不填 Provider ID。例如 text-embedding-3-small 或 BAAI/bge-m3。原生 DashScope text-embedding-v4 可留空自动读取。",
-                "type": "string",
-                "default": ""
-            },
-            "dimensions": {
-                "description": "实际输出维度",
-                "hint": "其他模型必填，与 AstrBot 的「嵌入维度」和实际 API 输出一致。例：text-embedding-3-small 默认 1536，BAAI/bge-m3 固定 1024。查官方文档并测试，不按模型名猜测；原生 v4 填 0 自动读取。更换模型需处理旧索引重建。",
-                "type": "int",
-                "default": 0
-            },
-            "upstream_batch_size": {
-                "description": "上游每批文本数",
-                "hint": "按服务商单次输入数量限制填写，范围 1–128，默认 10。不确定先填 1；DashScope 原生最多按 10 条拆批。不能突破模型的单条文本 Token 上限。",
-                "type": "int",
-                "default": 10
-            },
-            "port": {
-                "description": "本机接口端口",
-                "type": "int",
-                "default": 17695
-            },
-            "ttl_days": {
-                "description": "缓存有效天数",
-                "type": "int",
-                "default": 90
-            },
-            "max_entries": {
-                "description": "最多缓存条数",
-                "type": "int",
-                "default": 10000
-            },
-            "concurrency": {
-                "description": "上游最大并发",
-                "type": "int",
-                "default": 2
-            },
-            "revision": {
-                "description": "模型空间版本标识",
-                "hint": "确认上游模型空间变化后修改并重载；不会主动重建现有记忆索引。",
-                "type": "string",
-                "default": "v4-cache-1"
             }
         }
     },
@@ -293,9 +206,9 @@
             },
             "min_similarity_for_retrieval": {
                 "description": "召回最低向量相似度",
-                "hint": "过滤向量相似度低于该值的候选；纯关键词命中不受影响。范围 0-1，设为 0 表示不过滤。",
+                "hint": "过滤向量相似度低于该值的候选；纯关键词命中不受影响。默认 0.45，设为 0 表示不过滤。",
                 "type": "float",
-                "default": 0.0,
+                "default": 0.45,
                 "slider": {
                     "min": 0.0,
                     "max": 1.0,
@@ -304,9 +217,9 @@
             },
             "recent_memory_count": {
                 "description": "近期记忆保留数量",
-                "hint": "在每次召回中为当前范围内的近期记忆保留槽位，避免只依赖向量相似度。设为 0 可关闭。",
+                "hint": "仅在相关性结果不足单次召回数量时，用当前范围内的近期记忆补位；不再为它们保留固定槽位。默认 0（关闭）。",
                 "type": "int",
-                "default": 2,
+                "default": 0,
                 "slider": {
                     "min": 0,
                     "max": 20,
@@ -333,6 +246,16 @@
                     "event_only"
                 ],
                 "default": "all"
+            },
+            "tokenizer": {
+                "description": "中文分词器",
+                "hint": "jieba：词级分词，召回更准，首次使用常驻约 55 MB；builtin：内置单字/英文词元，不导入 jieba、省内存。切换后需要 /lmem rebuild-index 重建索引。",
+                "type": "string",
+                "options": [
+                    "jieba",
+                    "builtin"
+                ],
+                "default": "jieba"
             },
             "fallback_to_vector": {
                 "description": "降级到纯向量检索",
@@ -408,16 +331,11 @@
             },
             "injection_method": {
                 "description": "记忆注入位置",
-                "hint": "记忆注入到 LLM 请求的位置。extra_user_content(唯一支持)：以 mark_as_temp 临时片段追加到当前用户消息末尾，由 AstrBot 保存历史时自动过滤，不影响前缀缓存、完全不写入对话历史。user_message_before / user_message_after / fake_tool_call / fake_tool_call_deepseek_v4 / system_prompt：⚠️均已废弃（会改写用户消息或向对话历史写入消息），选择后自动回退至 extra_user_content。",
+                "hint": "记忆以 mark_as_temp 临时片段追加到当前用户消息末尾，由 AstrBot 保存历史时自动过滤，不影响前缀缓存、不写入对话历史。",
                 "type": "string",
                 "default": "extra_user_content",
                 "options": [
-                    "extra_user_content",
-                    "user_message_before",
-                    "user_message_after",
-                    "fake_tool_call",
-                    "fake_tool_call_deepseek_v4",
-                    "system_prompt"
+                    "extra_user_content"
                 ]
             },
             "auto_remove_injected": {
@@ -464,7 +382,7 @@
                 "description": "检索缓存最大条目数",
                 "hint": "限制内存中保留的检索结果数量。超过上限时自动淘汰最久未使用的结果。（允许范围：0–10000）",
                 "type": "int",
-                "default": 256,
+                "default": 32,
                 "slider": {
                     "min": 0,
                     "max": 10000,
@@ -481,9 +399,9 @@
         "items": {
             "decay_rate": {
                 "description": "每日衰减率",
-                "hint": "每天对记忆重要性的衰减比例。0.01 表示每天降低 1%。设为 0 可禁用衰减。（允许范围：0–1）",
+                "hint": "每天对记忆重要性的衰减比例。默认 0.005 表示每天降低 0.5%；访问会降低有效衰减率。设为 0 可禁用衰减。（允许范围：0–1）",
                 "type": "float",
-                "default": 0.01,
+                "default": 0.005,
                 "slider": {
                     "min": 0.0,
                     "max": 1.0,
@@ -525,9 +443,9 @@
             },
             "protected_importance_threshold": {
                 "description": "重要记忆保护阈值",
-                "hint": "重要性达到该值的记忆不参与每日重要性衰减。范围 0-1，默认 1.0 仅保护满分记忆。",
+                "hint": "重要性达到该值的记忆不参与每日重要性衰减。默认 0.6，保护重要性 60% 以上的记忆。（允许范围：0–1）",
                 "type": "float",
-                "default": 1.0,
+                "default": 0.6,
                 "slider": {
                     "min": 0.0,
                     "max": 1.0,
@@ -728,7 +646,7 @@
                 "description": "自主回忆最大工具调用次数",
                 "hint": "单次请求内记忆搜索/深读工具共享的最大调用次数，建议 3-6。（允许范围：1–20）",
                 "type": "int",
-                "default": 4,
+                "default": 3,
                 "slider": {
                     "min": 1,
                     "max": 20,
@@ -750,12 +668,18 @@
                 "description": "自主回忆单次返回长度上限（字符）",
                 "hint": "Beta 记忆工具单次返回内容的最大字符数，超出部分可分页续读，建议 4000-30000。（允许范围：500–100000）",
                 "type": "int",
-                "default": 12000,
+                "default": 6000,
                 "slider": {
                     "min": 500,
                     "max": 100000,
                     "step": 500
                 }
+            },
+            "enable_profile_tool": {
+                "description": "启用用户档案工具",
+                "hint": "开启后注册 update_user_profile，允许 Agent 主动写入用户档案（基础信息/偏好/当前状态/任务偏好）。写入走与自动总结相同的证据与置信度规则，并记录历史版本。默认关闭。",
+                "type": "bool",
+                "default": false
             }
         }
     },
@@ -917,6 +841,48 @@
             }
         }
     },
+    "channel_memory": {
+        "invisible": true,
+        "description": "群聊频道公共记忆",
+        "hint": "开启后群聊总结写入当前群共享的频道作用域，群内任何成员提问都能召回；召回时联合当前作用域与频道作用域，共享 top_k 预算。关闭时行为与旧版一致。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用频道公共记忆",
+                "hint": "群聊总结写入 livingmemory:channel:<平台>:<群ID> 公共作用域，个人记忆（私聊总结、显式写入）仍按各自作用域保存。",
+                "type": "bool",
+                "default": false
+            },
+            "min_user_slots": {
+                "description": "个人作用域保底槽位",
+                "hint": "联合召回时至少保留的个人/会话作用域结果条数，不足时由频道结果补齐。（允许范围：0–5）",
+                "type": "int",
+                "default": 1,
+                "slider": {
+                    "min": 0,
+                    "max": 5,
+                    "step": 1
+                }
+            },
+            "min_channel_slots": {
+                "description": "频道作用域保底槽位",
+                "hint": "联合召回时至少保留的频道作用域结果条数，不足时由个人结果补齐。（允许范围：0–5）",
+                "type": "int",
+                "default": 1,
+                "slider": {
+                    "min": 0,
+                    "max": 5,
+                    "step": 1
+                }
+            },
+            "include_archived": {
+                "description": "频道召回包含归档记忆",
+                "hint": "默认关闭：归档记忆继续排除在召回之外。开启后仅对频道作用域结果放宽状态过滤。",
+                "type": "bool",
+                "default": false
+            }
+        }
+    },
     "migration_settings": {
         "invisible": true,
         "description": "数据库迁移",
@@ -1036,7 +1002,7 @@
     "backup_settings": {
         "invisible": true,
         "description": "定期备份",
-        "hint": "每日自动备份记忆数据库，防止数据意外丢失",
+        "hint": "每日自动备份记忆数据库，并自动清理超过保留天数的每日备份与过期版本备份，防止数据目录无限增长",
         "type": "object",
         "items": {
             "enabled": {
@@ -1047,7 +1013,7 @@
             },
             "keep_days": {
                 "description": "备份保留天数",
-                "hint": "超过该天数的旧备份文件将被自动删除。默认保留 7 天。（允许范围：1–365）",
+                "hint": "每日备份与版本备份的保留天数；版本备份额外只保留最近 2 份，备份总量超过 512 MB 时从最旧开始清理。默认保留 7 天。（允许范围：1–365）",
                 "type": "int",
                 "default": 7,
                 "slider": {
@@ -1061,43 +1027,9 @@
     "forgetting_agent": {
         "invisible": true,
         "description": "自动清理设置",
-        "hint": "定期清理时间久远且重要性低的旧记忆，控制记忆库规模",
+        "hint": "定期将时间久远且重要性低的旧记忆归档（默认不删除），控制记忆库与索引规模",
         "type": "object",
         "items": {
-            "long_term_retention_enabled": {
-                "description": "长期记忆保留",
-                "hint": "默认关闭。保留独特历史和个人事实，只压缩至少跨3天重复的相同日常；已删除和已失效记忆不会恢复。",
-                "type": "bool",
-                "default": false
-            },
-            "retention_recent_days": {
-                "description": "近期日常完整保留天数",
-                "hint": "最近180天的重复日常全部保留。",
-                "type": "int",
-                "default": 180,
-                "slider": {"min": 1, "max": 36500, "step": 1}
-            },
-            "retention_sample_days": {
-                "description": "历史日常采样间隔（天）",
-                "hint": "每90天至少留一条，另保留第一次和最新一次。",
-                "type": "int",
-                "default": 90,
-                "slider": {"min": 1, "max": 3650, "step": 1}
-            },
-            "retention_min_occurrences": {
-                "description": "日常压缩的最少重复日期数",
-                "hint": "至少3个不同日期的相同正文；不泛化数量、名字和正文内日期。",
-                "type": "int",
-                "default": 3,
-                "slider": {"min": 3, "max": 100, "step": 1}
-            },
-            "retention_atom_days": {
-                "description": "长期原子保留天数",
-                "hint": "事实、关系、偏好与已发生事件默认至少3650天；计划、未知和失效原子遵守原规则。",
-                "type": "int",
-                "default": 3650,
-                "slider": {"min": 1, "max": 36500, "step": 1}
-            },
             "auto_cleanup_enabled": {
                 "description": "启用每日自动清理",
                 "hint": "每日重要性衰减后自动清理符合条件的旧记忆。",
@@ -1106,15 +1038,15 @@
             },
             "auto_archived_enabled": {
                 "description": "自动归档而非删除",
-                "hint": "开启后，自动清理候选会从检索索引移除并保留为 archived 文档，可在 Dashboard 中恢复。",
+                "hint": "默认开启：自动清理候选会从检索索引移除并保留为 archived 文档，可在 Dashboard 中恢复；关闭后会直接删除。",
                 "type": "bool",
-                "default": false
+                "default": true
             },
             "cleanup_days_threshold": {
                 "description": "清理天数阈值（天）",
-                "hint": "记忆创建超过该天数后进入清理候选。需同时满足重要性低于阈值才会被删除。（允许范围：1–3650）",
+                "hint": "记忆创建超过该天数后进入清理候选。默认 120 天，需同时满足重要性低于阈值才处理。（允许范围：1–3650）",
                 "type": "int",
-                "default": 30,
+                "default": 120,
                 "slider": {
                     "min": 1,
                     "max": 3650,
@@ -1123,9 +1055,9 @@
             },
             "cleanup_importance_threshold": {
                 "description": "清理重要性阈值",
-                "hint": "重要性低于该值的旧记忆才会被清理。0.3 表示重要性低于 30% 的记忆。（允许范围：0–1）",
+                "hint": "重要性低于该值的旧记忆才会被清理。默认 0.25 表示重要性低于 25% 的记忆。（允许范围：0–1）",
                 "type": "float",
-                "default": 0.3,
+                "default": 0.25,
                 "slider": {
                     "min": 0.0,
                     "max": 1.0,
@@ -1160,7 +1092,7 @@
                 "description": "候选数量",
                 "hint": "每次检测比较的最近记忆条数。（允许范围：1–20）",
                 "type": "int",
-                "default": 3,
+                "default": 5,
                 "slider": {
                     "min": 1,
                     "max": 20,
@@ -1181,6 +1113,65 @@
                 "slider": {
                     "min": 1,
                     "max": 500,
+                    "step": 1
+                }
+            }
+        }
+    },
+    "trace_settings": {
+        "invisible": true,
+        "description": "召回追踪",
+        "hint": "记录每次记忆召回的可解释轨迹（候选、路由、过滤原因、最终注入），用于排查“为什么召回到/没召回到这条记忆”。只写入内存环形缓冲；开启落盘后才写入数据目录，且默认不保存查询原文。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用召回追踪",
+                "hint": "关闭后召回链路不再记录任何追踪信息，仅保留原有行为。",
+                "type": "bool",
+                "default": true
+            },
+            "max_records": {
+                "description": "内存保留条数",
+                "hint": "进程内环形缓冲保留的最近追踪条数；0 表示关闭。超出后最旧记录被覆盖。（允许范围：0–1000）",
+                "type": "int",
+                "default": 50,
+                "slider": {
+                    "min": 0,
+                    "max": 1000,
+                    "step": 1
+                }
+            },
+            "persist_enabled": {
+                "description": "落盘为 JSONL",
+                "hint": "开启后按天写入数据目录的 recall_traces/YYYYMMDD.jsonl；默认关闭，避免持续写盘。",
+                "type": "bool",
+                "default": false
+            },
+            "include_query_text": {
+                "description": "保存查询原文",
+                "hint": "默认只保存查询哈希；开启后追踪会包含用户查询原文，请按隐私要求谨慎启用。",
+                "type": "bool",
+                "default": false
+            },
+            "max_file_mb": {
+                "description": "单日文件上限",
+                "hint": "单个 JSONL 文件达到该大小后当天不再写入新追踪。（允许范围：1–1024 MB）",
+                "type": "int",
+                "default": 10,
+                "slider": {
+                    "min": 1,
+                    "max": 1024,
+                    "step": 1
+                }
+            },
+            "retention_days": {
+                "description": "保留天数",
+                "hint": "超过该天数的 JSONL 追踪文件会在下次写入时自动清理。（允许范围：1–365 天）",
+                "type": "int",
+                "default": 7,
+                "slider": {
+                    "min": 1,
+                    "max": 365,
                     "step": 1
                 }
             }
@@ -1282,6 +1273,120 @@
                     "max": 1.0,
                     "step": 0.01
                 }
+            }
+        }
+    },
+    "profile_settings": {
+        "invisible": true,
+        "description": "用户档案",
+        "hint": "按「记忆作用域 + 人格」维护结构化、可版本化的用户档案；总结时增量更新，召回时作为固定短块注入。默认开启，注入预算固定，不额外增加 LLM 调用。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用用户档案",
+                "hint": "开启后总结产出会合并进用户档案，并在每次召回时注入档案短块；关闭后完全不读写档案。",
+                "type": "bool",
+                "default": true
+            },
+            "max_chars": {
+                "description": "档案注入字符上限",
+                "hint": "档案注入文本的最大字符数，独立于记忆注入预算（记忆 3000 字符）。越大信息越全，但会占用更多上下文。（允许范围：50–2000）",
+                "type": "int",
+                "default": 300,
+                "slider": {
+                    "min": 50,
+                    "max": 2000,
+                    "step": 10
+                }
+            },
+            "min_confidence": {
+                "description": "最低置信度",
+                "hint": "总结产出的档案更新只有达到该置信度且证据有效时才直接生效；否则进入待确认候选。（允许范围：0–1）",
+                "type": "float",
+                "default": 0.6,
+                "slider": {
+                    "min": 0.0,
+                    "max": 1.0,
+                    "step": 0.05
+                }
+            },
+            "history_limit": {
+                "description": "历史版本上限",
+                "hint": "每个档案保留的历史版本条数，超出后自动清理最旧版本；不会删除当前档案。（允许范围：1–200）",
+                "type": "int",
+                "default": 20,
+                "slider": {
+                    "min": 1,
+                    "max": 200,
+                    "step": 1
+                }
+            },
+            "max_pending": {
+                "description": "待确认候选上限",
+                "hint": "低置信度或证据不足的档案更新进入待确认列表，最多保留的候选条数，超出后丢弃最旧候选。（允许范围：1–500）",
+                "type": "int",
+                "default": 50,
+                "slider": {
+                    "min": 1,
+                    "max": 500,
+                    "step": 1
+                }
+            }
+        }
+    },
+    "external_api": {
+        "invisible": false,
+        "description": "外部记忆 API",
+        "hint": "允许外部 Agent 终端通过 API Key 读写记忆（默认关闭）。开启后插件会启动独立 HTTP 监听，并通过 MCP bridge 或 curl 使用；建议仅本机使用或置于 HTTPS 反向代理之后。",
+        "type": "object",
+        "items": {
+            "enabled": {
+                "description": "启用外部记忆 API",
+                "hint": "开启后插件启动独立的 HTTP 监听（默认 127.0.0.1:7801），提供 /page/external 接口；关闭时所有外部接口返回 404。修改后需重载插件。",
+                "type": "bool",
+                "default": false
+            },
+            "listen_host": {
+                "description": "监听地址",
+                "hint": "外部 API 绑定地址，默认仅本机 127.0.0.1。若经反向代理暴露，保持回环地址并由代理转发。",
+                "type": "string",
+                "default": "127.0.0.1"
+            },
+            "listen_port": {
+                "description": "监听端口",
+                "hint": "外部 API 监听端口，默认 7801。修改后需重载插件。",
+                "type": "int",
+                "default": 7801
+            },
+            "max_request_bytes": {
+                "description": "请求体上限（字节）",
+                "hint": "单个请求体最大字节数，默认 262144（256 KiB），超过返回 400。",
+                "type": "int",
+                "default": 262144
+            },
+            "default_rate_limit_per_min": {
+                "description": "默认每分钟请求上限",
+                "hint": "新建 API Key 的默认每分钟请求数，可在创建 Key 时覆盖。",
+                "type": "int",
+                "default": 60
+            },
+            "default_write_limit_per_min": {
+                "description": "默认每分钟写入上限",
+                "hint": "新建 API Key 的默认每分钟写入次数；召回、查询不计入写入限流。",
+                "type": "int",
+                "default": 20
+            },
+            "audit_retention_days": {
+                "description": "审计日志保留天数",
+                "hint": "审计日志位于插件数据目录 external_api_audit.jsonl，按配置天数自动清理，默认 30 天。",
+                "type": "int",
+                "default": 30
+            },
+            "trust_proxy_headers": {
+                "description": "信任反向代理头",
+                "hint": "开启后审计日志使用 X-Forwarded-For 作为客户端地址；仅在请求确实经过可信反向代理时开启。",
+                "type": "bool",
+                "default": false
             }
         }
     }

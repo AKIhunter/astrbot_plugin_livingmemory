@@ -3,7 +3,6 @@
 负责处理AstrBot事件钩子
 """
 
-from .memory_scope import adapter_access
 import asyncio
 from typing import Any
 
@@ -21,9 +20,7 @@ from .event_handler_modules import (
 from .managers.conversation_manager import ConversationManager
 from .managers.memory_engine import MemoryEngine
 from .memory_scope import adapter_access
-from .identity import is_synthetic_memory_event
 from .processors.memory_processor import MemoryProcessor
-from .utils.injection_adapter import InjectionAdapter
 
 
 class EventHandler:
@@ -39,7 +36,6 @@ class EventHandler:
         memory_processor: MemoryProcessor,
         conversation_manager: ConversationManager,
         consolidation_manager=None,
-        identity_store=None,
     ):
         """
         初始化事件处理器
@@ -71,16 +67,13 @@ class EventHandler:
         self._storage_session_tasks: dict[str, asyncio.Task] = {}
         self._shutting_down = False
 
-        self._injection_adapter = InjectionAdapter()
         self._memory_recall = MemoryRecall(
             context,
             config_manager,
             memory_engine,
             conversation_manager,
             self._message_utils,
-            self._injection_adapter,
             storage_session_tasks=self._storage_session_tasks,
-            identity_store=identity_store,
         )
 
         self._memory_reflection = MemoryReflection(
@@ -99,10 +92,7 @@ class EventHandler:
 
     async def handle_all_group_messages(self, event: AstrMessageEvent):
         """Capture all group messages for memory storage"""
-        if is_synthetic_memory_event(event):
-            return
-        with adapter_access(self.config_manager, event, write=True):
-            await self._group_capture.handle_all_group_messages(event)
+        await self._group_capture.handle_all_group_messages(event)
 
     async def handle_memory_recall(self, event: AstrMessageEvent, req: ProviderRequest):
         """Query and inject long-term memory before LLM request"""

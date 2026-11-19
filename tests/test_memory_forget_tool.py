@@ -20,7 +20,7 @@ INVALID_IDS_ERROR = "memory_ids must be a non-empty list of integers"
 def _patch_persona_id():
     """默认人格过滤开启；统一把 get_persona_id 桩成 persona_a。"""
     with patch(
-        "astrbot_plugin_livingmemory.core.tools.agentic_recall_common.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_a"
@@ -161,13 +161,9 @@ async def test_forget_tool_rejects_invalid_memory_ids(memory_ids):
 @pytest.mark.asyncio
 async def test_forget_tool_rejects_too_many_ids():
     engine = _make_engine({index: _memory(index) for index in range(1, 5)})
-    tool = _tool(
-        engine, config=_config(agent_tools={"forget_tool_max_memories": 3})
-    )
+    tool = _tool(engine, config=_config(agent_tools={"forget_tool_max_memories": 3}))
 
-    result = json.loads(
-        await tool.call(_make_run_context(), memory_ids=[1, 2, 3, 4])
-    )
+    result = json.loads(await tool.call(_make_run_context(), memory_ids=[1, 2, 3, 4]))
 
     assert result == {
         "forgotten": False,
@@ -198,9 +194,7 @@ async def test_forget_tool_rejects_scope_mismatch_all_or_nothing(
     engine = _make_engine(memories)
     tool = _tool(engine)
 
-    result = json.loads(
-        await tool.call(_make_run_context(), memory_ids=memory_ids)
-    )
+    result = json.loads(await tool.call(_make_run_context(), memory_ids=memory_ids))
 
     assert result["forgotten"] is False
     assert result["invalid_ids"] == invalid_ids

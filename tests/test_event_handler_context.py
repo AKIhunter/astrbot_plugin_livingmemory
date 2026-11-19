@@ -2,9 +2,6 @@
 Event handler tests: prompt fallback, context expansion and summary windows.
 """
 
-import asyncio
-import json
-import logging
 import time
 from datetime import datetime
 from types import SimpleNamespace
@@ -14,20 +11,15 @@ import pytest
 from astrbot_plugin_livingmemory.core.base.config_manager import ConfigManager
 from astrbot_plugin_livingmemory.core.event_handler import EventHandler
 
-from astrbot.api.platform import MessageType
-
-
 
 from tests.event_handler_support import (
     _make_event,
-    _make_real_handler,
     _make_req,
     _make_resp,
-    _seed_turns,
-    conversation_manager,
-    handler,
-    memory_engine,
-    memory_processor,
+    conversation_manager as conversation_manager,
+    handler as handler,
+    memory_engine as memory_engine,
+    memory_processor as memory_processor,
 )
 
 # ==================== system_prompt 自动回退测试 ====================
@@ -75,7 +67,7 @@ async def test_system_prompt_auto_falls_back_to_extra_user_content(
     req = _make_req("query text")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -145,7 +137,7 @@ async def test_context_expansion_enriches_query(
     req = _make_req("当前用户消息")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -205,7 +197,7 @@ async def test_context_expansion_excludes_stale_and_undated_messages(
     event.get_message_str = Mock(return_value="当前消息")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -259,7 +251,7 @@ async def test_context_expansion_skips_when_empty(
     req = _make_req("唯一一条消息")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -290,7 +282,7 @@ async def test_pending_summary_retry_max_abandons(
     resp = _make_resp("assistant reply")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_reflection.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -334,7 +326,7 @@ async def test_pending_summary_retry_merges_range(
     resp = _make_resp("assistant reply")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_reflection.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -424,7 +416,7 @@ async def test_reflection_window_split_chooses_oldest_segment(
     handler._memory_reflection._storage_task = AsyncMock()
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_reflection.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -442,5 +434,3 @@ async def test_reflection_window_split_chooses_oldest_segment(
     assert storage_call.args[3] == 0  # start_index 不变
     assert storage_call.args[4] == expected_end
     assert len(storage_call.args[1]) == expected_end
-
-

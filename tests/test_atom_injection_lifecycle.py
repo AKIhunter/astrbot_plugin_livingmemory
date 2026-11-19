@@ -1,7 +1,6 @@
 """Lifecycle-resolved recall must stay authoritative through prompt formatting."""
 
 import copy
-import json
 import time
 
 import aiosqlite
@@ -10,14 +9,19 @@ import pytest
 from astrbot_plugin_livingmemory.core.managers.memory_engine_crud import (
     MemoryEngineCrudMixin,
 )
-from astrbot_plugin_livingmemory.core.managers.memory_engine_evidence import (
-    MemoryEngineEvidenceMixin,
+from astrbot_plugin_livingmemory.core.managers.memory_engine_agentic import (
+    MemoryEngineAgenticMixin,
+)
+from astrbot_plugin_livingmemory.core.managers.memory_engine_recall import (
+    MemoryEngineRecallMixin,
 )
 from astrbot_plugin_livingmemory.core.retrieval.hybrid_retriever import HybridResult
 from astrbot_plugin_livingmemory.core.utils import format_memories_for_injection
 
 
-class _RecallEngine(MemoryEngineCrudMixin, MemoryEngineEvidenceMixin):
+class _RecallEngine(
+    MemoryEngineRecallMixin, MemoryEngineCrudMixin, MemoryEngineAgenticMixin
+):
     """Exercise production SQL/lifecycle code without starting vector services."""
 
     def __init__(self, connection):
@@ -25,31 +29,14 @@ class _RecallEngine(MemoryEngineCrudMixin, MemoryEngineEvidenceMixin):
         self.atom_enabled = True
         self.atom_store = object()
 
-    async def get_memory(self, memory_id):
-        cursor = await self.db_connection.execute(
-            "SELECT id, text, metadata FROM documents WHERE id=?", (memory_id,)
-        )
-        row = await cursor.fetchone()
-        return {"id": row[0], "text": row[1], "metadata": json.loads(row[2])} if row else None
-
 
 async def _create_atoms(connection, rows):
-    # 新校验回查当前父记录及子项归属；夹具使用真实列结构，生命周期断言保持不变。
     await connection.execute(
         "CREATE TABLE memory_atoms (id INTEGER PRIMARY KEY, parent_memory_id INTEGER, "
-        "content TEXT, status TEXT, expires_at REAL, session_id TEXT, persona_id TEXT, metadata TEXT)"
+        "content TEXT, status TEXT, expires_at REAL)"
     )
     await connection.executemany(
-        "INSERT INTO memory_atoms VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [(*row, "synthetic-scope", "synthetic-persona", '{"adapter_id":"synthetic-adapter"}') for row in rows],
-    )
-    await connection.execute(
-        "CREATE TABLE documents (id INTEGER PRIMARY KEY, text TEXT, metadata TEXT)"
-    )
-    parent = _parent_result()
-    await connection.execute(
-        "INSERT INTO documents VALUES (?, ?, ?)",
-        (parent.doc_id, parent.content, json.dumps(parent.metadata)),
+        "INSERT INTO memory_atoms VALUES (?, ?, ?, ?, ?)", rows
     )
     await connection.commit()
 
@@ -63,9 +50,6 @@ def _parent_result():
         vector_score=None,
         content="STALE_TASK_A and LIVE_TASK_B",
         metadata={
-            "session_id": "synthetic-scope",
-            "persona_id": "synthetic-persona",
-            "adapter_id": "synthetic-adapter",
             "atom_types": ["planned"],
             "summary_schema_version": "v2",
             "persona_summary": "I remember STALE_TASK_A and LIVE_TASK_B.",
@@ -77,8 +61,12 @@ def _parent_result():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("policy", ["_apply_atom_policy", "_apply_agentic_atom_policy"])
-@pytest.mark.parametrize("hidden_status", ["expired", "forgotten", "superseded", "active"])
-async def test_partial_atom_expiry_cannot_reenter_prompt(tmp_path, policy, hidden_status):
+@pytest.mark.parametrize(
+    "hidden_status", ["expired", "forgotten", "superseded", "active"]
+)
+async def test_partial_atom_expiry_cannot_reenter_prompt(
+    tmp_path, policy, hidden_status
+):
     parent = _parent_result()
     original = copy.deepcopy(parent)
     now = time.time()
@@ -98,7 +86,10 @@ async def test_partial_atom_expiry_cannot_reenter_prompt(tmp_path, policy, hidde
         recalled = await getattr(engine, policy)([parent])
         # The automatic recall hook passes dictionaries to the formatter.
         prompt = format_memories_for_injection(
-            [{"content": result.content, "metadata": result.metadata} for result in recalled]
+            [
+                {"content": result.content, "metadata": result.metadata}
+                for result in recalled
+            ]
         )
 
         assert "STALE_TASK_A" not in prompt

@@ -21,8 +21,7 @@ LOCALE_DIR = PLUGIN_ROOT / ".astrbot-plugin" / "i18n"
 LANG_TO_LOCALE = {"zh": "zh-CN", "en": "en-US", "ru": "ru-RU", "ja": "ja-JP"}
 
 # Providers and reply language stay on the host configuration page.
-# 统一检索授权在专页使用版本校验保存，不能从普通设置绕过并发保护。
-HOST_CONFIG_GROUPS = {"provider_settings", "bot_language", "unified_context"}
+HOST_CONFIG_GROUPS = {"provider_settings", "bot_language"}
 
 _SLIDER_KEYS = ("min", "max", "step")
 
@@ -204,17 +203,6 @@ class SettingsHandler:
                         "fields": fields,
                     }
                 )
-        # 页面归入「访问与隔离 → 记忆隔离设置」，真实配置 path 不搬家。
-        audience = next((s for s in sections if s["key"] == "audience"), None)
-        isolation = next((s for s in sections if s["key"] == "filtering_settings"), None)
-        if audience and isolation:
-            isolation["fields"].extend(audience["fields"])
-            isolation["notice"] = (
-                "重要：默认上限1，敏感开关关闭。开启后私聊及2/3级记忆可按上限进入群聊，"
-                "群成员可能看到隐私。启用记忆白名单时，来源与目的场景均须命中白名单；"
-                "有效账号绑定不自动增加白名单授权。显式私密、隔离会话及人物/人格边界优先。"
-            )
-            sections.remove(audience)
         initializer = getattr(self.plugin, "initializer", None)
         engine = (
             initializer.memory_engine
@@ -288,16 +276,6 @@ class SettingsHandler:
         unknown = sorted(set(values) - self._allowed_paths())
         if unknown:
             return self.utils.error(f"不支持的配置项: {', '.join(unknown)}")
-        for path, value in values.items():
-            if path.startswith("audience."):
-                valid = (type(value) is int and 0 <= value <= 3) if path.endswith(
-                    "cross_group_max_sensitivity"
-                ) else type(value) is bool
-                if not valid:
-                    return self.utils.error("共享开关必须为布尔值，敏感等级必须为0–3的整数")
-        if "audience.sensitive_to_group_recall" in values:
-            # 用户保存新开关后淘汰旧兼容授权，关闭新开关必须确实阻止私聊进群。
-            values = {**values, "audience.private_to_group_recall": False}
 
         config_manager = getattr(self.plugin, "config_manager", None)
         if config_manager is None:

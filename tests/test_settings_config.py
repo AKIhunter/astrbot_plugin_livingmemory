@@ -1,6 +1,11 @@
 """Advanced configuration editing through the dashboard settings API."""
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
+import asyncio
+import json
+
+import aiosqlite
 
 import pytest
 from quart import Quart
@@ -10,6 +15,7 @@ from astrbot_plugin_livingmemory.core.page_api_modules.settings_handler import (
     SettingsHandler,
 )
 from astrbot_plugin_livingmemory.core.page_api_modules.utils import PageApiUtils
+from astrbot_plugin_livingmemory.core.managers.adapter_migrator import AdapterMigrator
 
 
 class _WritableConfig(dict):
@@ -34,19 +40,92 @@ def _handler(config_manager: ConfigManager) -> SettingsHandler:
     return SettingsHandler(PageApiUtils(), plugin)
 
 
-def test_apply_updates_persists_normalized_values() -> None:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_adapter_id, updated_id", [(None, 1), ("qq-a", 2)])
+async def test_adapter_assignment_moves_legacy_ownership_without_changing_scope(
+    tmp_path, source_adapter_id, updated_id
+):
+    path = tmp_path / "legacy.db"
+    db = await aiosqlite.connect(path)
+    await db.executescript("""
+        CREATE TABLE documents(id INTEGER PRIMARY KEY, text TEXT, metadata TEXT);
+        CREATE TABLE migration_status(key TEXT PRIMARY KEY, value TEXT, updated_at TEXT);
+        INSERT INTO documents VALUES(1, 'legacy', '{"session_id":"livingmemory:global"}');
+        INSERT INTO documents VALUES(2, 'known', '{"session_id":"qq-a:FriendMessage:123","adapter_id":"qq-a"}');
+    """)
+    await db.commit()
+    meta = SimpleNamespace(id="wechat-a", name="wechat")
+    host = SimpleNamespace(meta=lambda: meta)
+    engine = SimpleNamespace(
+        db_connection=db,
+        _db_write_lock=asyncio.Lock(),
+        adapter_migrator=AdapterMigrator(str(path)),
+        _invalidate_search_cache=lambda: None,
+    )
+    plugin = SimpleNamespace(
+        config_manager=ConfigManager({}),
+        initializer=SimpleNamespace(memory_engine=engine),
+        context=SimpleNamespace(
+            get_config=lambda: {"platform": []},
+            platform_manager=SimpleNamespace(get_insts=lambda: [host]),
+        ),
+        _ensure_plugin_ready=AsyncMock(return_value=(True, "")),
+    )
+    handler = SettingsHandler(PageApiUtils(), plugin)
+    try:
+        app = Quart(__name__)
+        async with app.test_request_context(
+            "/",
+            method="POST",
+            json={
+                "adapter_id": "wechat-a",
+                "source_adapter_id": source_adapter_id,
+                "session_id": "livingmemory:global"
+                if source_adapter_id is None
+                else None,
+            },
+        ):
+            result = await handler.assign_adapter()
+        assert result["data"]["updated"] == 1
+        assert result["data"]["backup_path"]
+        rows = await (
+            await db.execute("SELECT metadata FROM documents ORDER BY id")
+        ).fetchall()
+        selected = json.loads(rows[updated_id - 1][0])
+        assert selected["adapter_id"] == "wechat-a"
+        assert selected["session_id"] == (
+            "livingmemory:global" if updated_id == 1 else "qq-a:FriendMessage:123"
+        )
+        other = json.loads(rows[1 if updated_id == 1 else 0][0])
+        assert other.get("adapter_id") == ("qq-a" if updated_id == 1 else None)
+    finally:
+        await db.close()
+
+
+def test_apply_updates_persists_valid_values() -> None:
     raw = _WritableConfig({"recall_engine": {"top_k": 5}, "memory_dedup": {}})
     manager = ConfigManager(raw)
 
     updated = manager.apply_updates(
-        {"recall_engine.top_k": 999, "memory_dedup.enabled": False}
+        {"recall_engine.top_k": 8, "memory_dedup.enabled": False}
     )
 
     assert raw.saved == 1
-    assert updated["recall_engine"]["top_k"] == 50  # clamped to the allowed maximum
+    assert updated["recall_engine"]["top_k"] == 8
     assert updated["memory_dedup"]["enabled"] is False
-    assert manager.get("recall_engine.top_k") == 50
+    assert manager.get("recall_engine.top_k") == 8
     assert manager.get("memory_dedup.enabled") is False
+
+
+def test_apply_updates_rejects_out_of_range_value_without_saving() -> None:
+    raw = _WritableConfig({"recall_engine": {"top_k": 5}})
+    manager = ConfigManager(raw)
+
+    with pytest.raises(ValueError):
+        manager.apply_updates({"recall_engine.top_k": 999})
+
+    assert raw.saved == 0
+    assert manager.get("recall_engine.top_k") == 5
 
 
 def test_apply_updates_requires_writable_config() -> None:
@@ -81,7 +160,11 @@ def test_settings_fields_are_localized_and_carry_values() -> None:
     sections = {}
     for group, meta in handler._groups():
         fields = handler._flatten_fields(
-            group, "", meta.get("items") or {}, locale_data, handler.plugin.config_manager
+            group,
+            "",
+            meta.get("items") or {},
+            locale_data,
+            handler.plugin.config_manager,
         )
         sections[group] = fields
 
@@ -122,12 +205,7 @@ async def test_settings_routes_read_and_update_config() -> None:
     for section in sections:
         for field in section["fields"]:
             assert field["label"]
-            # 已上线页面将 audience 字段集中展示于隔离卡片，保存仍使用原点路径。
-            assert field["path"] in handler._allowed_paths()
-            assert field["path"].startswith(section["key"] + ".") or (
-                section["key"] == "filtering_settings"
-                and field["path"].startswith("audience.")
-            )
+            assert field["path"].startswith(section["key"] + ".")
 
     response = await client.post(
         "/config/update", json={"values": {"recall_engine.top_k": 7}}
@@ -144,3 +222,24 @@ async def test_settings_routes_read_and_update_config() -> None:
     )
     payload = await response.get_json()
     assert payload["status"] == "error"
+
+
+@pytest.mark.asyncio
+async def test_adapter_choices_keep_offline_instances_of_the_same_type():
+    handler = _handler(ConfigManager({}))
+    handler.plugin.context.get_config = lambda: {
+        "platform": [
+            {"id": "qq-a", "type": "aiocqhttp"},
+            {"id": "qq-b", "type": "aiocqhttp", "enable": False},
+        ]
+    }
+    async with Quart(__name__).test_request_context("/"):
+        response = await handler.get_config()
+    field = next(
+        field
+        for section in response["data"]["sections"]
+        for field in section["fields"]
+        if field["path"] == "filtering_settings.shared_adapter_ids"
+    )
+    assert field["options"] == ["qq-a", "qq-b"]
+    assert field["value"] is None

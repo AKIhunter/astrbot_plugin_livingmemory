@@ -26,11 +26,6 @@ EXPECTED_OPTION_LABELS = {
         },
         "recall_engine.injection_method": {
             "extra_user_content": "Extra User Content",
-            "user_message_before": "Before User Message (deprecated)",
-            "user_message_after": "After User Message (deprecated)",
-            "fake_tool_call": "Fake Tool Call (deprecated)",
-            "fake_tool_call_deepseek_v4": "Fake Tool Call (DeepSeek V4, deprecated)",
-            "system_prompt": "System Prompt (deprecated)",
         },
         "recall_engine.fusion_mode": {
             "score": "Normalized Score",
@@ -39,6 +34,10 @@ EXPECTED_OPTION_LABELS = {
         "recall_engine.memory_type_filter": {
             "all": "All Memories",
             "event_only": "Events and Facts",
+        },
+        "recall_engine.tokenizer": {
+            "jieba": "jieba word segmentation",
+            "builtin": "Built-in tokenizer (low memory)",
         },
         "filtering_settings.memory_scope_mode": {
             "legacy": "Legacy",
@@ -73,13 +72,6 @@ EXPECTED_OPTION_LABELS = {
         },
         "recall_engine.injection_method": {
             "extra_user_content": "Дополнительный контент пользователя",
-            "user_message_before": "Перед сообщением пользователя (устарело)",
-            "user_message_after": "После сообщения пользователя (устарело)",
-            "fake_tool_call": "Фейковый вызов инструмента (устарело)",
-            "fake_tool_call_deepseek_v4": (
-                "Фейковый вызов инструмента (DeepSeek V4, устарело)"
-            ),
-            "system_prompt": "Системная инструкция (устарело)",
         },
         "recall_engine.fusion_mode": {
             "score": "Нормализованная оценка",
@@ -88,6 +80,10 @@ EXPECTED_OPTION_LABELS = {
         "recall_engine.memory_type_filter": {
             "all": "Все воспоминания",
             "event_only": "События и факты",
+        },
+        "recall_engine.tokenizer": {
+            "jieba": "Сегментация jieba",
+            "builtin": "Встроенный токенизатор (меньше памяти)",
         },
         "filtering_settings.memory_scope_mode": {
             "legacy": "Legacy",
@@ -122,11 +118,6 @@ EXPECTED_OPTION_LABELS = {
         },
         "recall_engine.injection_method": {
             "extra_user_content": "追加到用户消息末尾",
-            "user_message_before": "用户消息前缀（已废弃）",
-            "user_message_after": "用户消息后缀（已废弃）",
-            "fake_tool_call": "伪造工具调用（已废弃）",
-            "fake_tool_call_deepseek_v4": "伪造工具调用（DeepSeek V4，已废弃）",
-            "system_prompt": "系统提示词（已废弃）",
         },
         "recall_engine.fusion_mode": {
             "score": "归一化分数",
@@ -135,6 +126,10 @@ EXPECTED_OPTION_LABELS = {
         "recall_engine.memory_type_filter": {
             "all": "全部记忆",
             "event_only": "事件与事实",
+        },
+        "recall_engine.tokenizer": {
+            "jieba": "jieba 词级分词",
+            "builtin": "内置分词（省内存）",
         },
         "filtering_settings.memory_scope_mode": {
             "legacy": "Legacy（旧版）",
@@ -169,11 +164,6 @@ EXPECTED_OPTION_LABELS = {
         },
         "recall_engine.injection_method": {
             "extra_user_content": "ユーザーメッセージ末尾",
-            "user_message_before": "ユーザーメッセージ前（非推奨）",
-            "user_message_after": "ユーザーメッセージ後（非推奨）",
-            "fake_tool_call": "偽ツール呼び出し（非推奨）",
-            "fake_tool_call_deepseek_v4": "偽ツール呼び出し（DeepSeek V4・非推奨）",
-            "system_prompt": "システムプロンプト（非推奨）",
         },
         "recall_engine.fusion_mode": {
             "score": "正規化スコア",
@@ -182,6 +172,10 @@ EXPECTED_OPTION_LABELS = {
         "recall_engine.memory_type_filter": {
             "all": "すべての記憶",
             "event_only": "出来事と事実",
+        },
+        "recall_engine.tokenizer": {
+            "jieba": "jieba 単語分割",
+            "builtin": "組み込みトークナイザー（省メモリ）",
         },
         "filtering_settings.memory_scope_mode": {
             "legacy": "Legacy（旧版）",
@@ -212,13 +206,21 @@ def _load_json(path: Path) -> dict[str, Any]:
 def _iter_schema_items(
     schema: dict[str, Any], prefix: str = ""
 ) -> list[tuple[str, dict[str, Any]]]:
+    """Yield every schema item that is rendered somewhere in the UI.
+
+    Dashboard-rendered groups are marked ``invisible`` on the host config page,
+    but their fields are still served by ``page/config`` and rendered by the
+    dashboard Settings page. Recurse into groups regardless of visibility and
+    only skip the leaves that are explicitly hidden.
+    """
     items: list[tuple[str, dict[str, Any]]] = []
     for key, meta in schema.items():
-        if not isinstance(meta, dict) or meta.get("invisible"):
+        if not isinstance(meta, dict):
             continue
 
         path = f"{prefix}.{key}" if prefix else key
-        items.append((path, meta))
+        if not meta.get("invisible"):
+            items.append((path, meta))
 
         if meta.get("type") == "object" and isinstance(meta.get("items"), dict):
             items.extend(_iter_schema_items(meta["items"], path))
@@ -240,6 +242,17 @@ def test_plugin_i18n_covers_visible_schema_text() -> None:
     locale_paths = sorted(I18N_DIR.glob("*.json"))
 
     assert locale_paths, "缺少插件 i18n locale 文件"
+
+    schema_paths = {path for path, _ in schema_items}
+    # 守卫必须真正覆盖 Dashboard 渲染的隐藏分组 + 宿主配置页字段。
+    assert len(schema_paths) >= 100, f"schema 覆盖疑似回退: {len(schema_paths)} 项"
+    for required in (
+        "provider_settings.embedding_provider_id",
+        "access_control.identity_aliases",
+        "reflection_engine.max_segments_per_run",
+        "filtering_settings.memory_scope_mode",
+    ):
+        assert required in schema_paths, f"守卫未覆盖 {required}"
 
     for locale_path in locale_paths:
         locale_config = _load_json(locale_path).get("config", {})
@@ -273,7 +286,9 @@ def test_plugin_i18n_covers_option_labels() -> None:
 
         for config_path, meta in option_items:
             locale_item = _get_path(locale_config, config_path)
-            labels = locale_item.get("labels") if isinstance(locale_item, dict) else None
+            labels = (
+                locale_item.get("labels") if isinstance(locale_item, dict) else None
+            )
             if not isinstance(labels, list) or len(labels) != len(meta["options"]):
                 bad_labels.append(config_path)
                 continue

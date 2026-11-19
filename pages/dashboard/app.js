@@ -11,9 +11,9 @@ import {
   SystemPage,
   PromptPage,
   SettingsPage,
-  KnowledgePage,
-  BindingPage,
+  NotReadyBanner,
   esc,
+  unwrapResponse,
 } from "./modules/index.js";
 
 (() => {
@@ -50,14 +50,42 @@ import {
      Initialize Modules
      ================================================================ */
   const api = new ApiClient();
+  const notReadyBanner = new NotReadyBanner(api, { onReady: () => refreshCurrentPage() });
+  /* utils.unwrapResponse 在所有 Page API 响应上调用该钩子（含 graph-ui 直连请求）。 */
+  window.lmReportPluginNotReady = (response) => notReadyBanner.show(response);
   const peekPanel = new PeekPanel(state, api);
   const memoryPage = new MemoryPage(state, api, peekPanel);
   const recallPage = new RecallPage(state, api, peekPanel);
   const systemPage = new SystemPage(state, api);
   const promptPage = new PromptPage(state, api);
   const settingsPage = new SettingsPage(state, api);
-  const knowledgePage = new KnowledgePage(state, api);
-  const bindingPage = new BindingPage(state, api, peekPanel);
+
+  /* 懒加载页面共用加载器：首次进入才 import 对应 chunk，失败提示后可重试。 */
+  const lazyPages = {};
+  const lazyPageLoads = {};
+  function ensureLazyPage(name, file, className) {
+    if (lazyPages[name]) return Promise.resolve(lazyPages[name]);
+    if (!lazyPageLoads[name]) {
+      const moduleUrl = new URL("./assets/" + file, document.baseURI).href;
+      lazyPageLoads[name] = import(moduleUrl)
+        .then((module) => {
+          lazyPages[name] = new module[className](state, api);
+          lazyPages[name].init();
+          return lazyPages[name];
+        })
+        .catch((error) => {
+          showToast(error.message || window.t("misc.requestFailed"), true);
+          return null;
+        })
+        .finally(() => {
+          lazyPageLoads[name] = null;
+        });
+    }
+    return lazyPageLoads[name];
+  }
+  const ensureProfilePage = () => ensureLazyPage("profile", "profile.min.js", "ProfilePage");
+  const ensureDiagnosticsPage = () =>
+    ensureLazyPage("diagnostics", "diagnostics.min.js", "DiagnosticsPage");
 
   function hydrateIcons() {
     if (!window.lucide || typeof window.lucide.createIcons !== "function") return;
@@ -69,22 +97,6 @@ import {
     });
   }
 
-  function initMotionField() {
-    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-
-    let frame = 0;
-    document.addEventListener("pointermove", (event) => {
-      if (frame || document.documentElement.dataset.style !== "editorial") return;
-      frame = window.requestAnimationFrame(() => {
-        const x = (event.clientX / Math.max(window.innerWidth, 1) - 0.5) * 12;
-        const y = (event.clientY / Math.max(window.innerHeight, 1) - 0.5) * 12;
-        document.documentElement.style.setProperty("--field-x", x.toFixed(2) + "px");
-        document.documentElement.style.setProperty("--field-y", y.toFixed(2) + "px");
-        frame = 0;
-      });
-    }, { passive: true });
-  }
-
   /* ================================================================
      Toast Notification
      ================================================================ */
@@ -92,14 +104,12 @@ import {
   function showToast(msg, isError = false) {
     const el = document.getElementById("toast");
     el.textContent = msg;
-    el.classList.remove("visible", "error");
-    if (isError) el.classList.add("error");
-    void el.offsetWidth;
+    el.classList.toggle("error", isError);
     el.classList.add("visible");
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       el.classList.remove("visible");
-    }, 2500);
+    }, 3200);
   }
 
   /* ================================================================
@@ -109,17 +119,16 @@ import {
   let pageInitialized = false;
   async function switchPage(name) {
     if (pageInitialized && name === state.page) return;
-    if (memoryPage._bulkBusy || memoryPage._transferBusy || knowledgePage.busy || bindingPage.busy) {
+    if (memoryPage._bulkBusy || memoryPage._transferBusy) {
       showToast(window.t("flow.waitForSave"));
       return;
     }
+    if (state.page === "settings" && !await settingsPage.canLeave()) return;
+    if (state.page === "profile" && lazyPages.profile && !await lazyPages.profile.canLeave()) return;
     const generation = ++navigationGeneration;
-    if (state.page === "knowledge" && !await knowledgePage.canLeave()) return;
     if (state.page === "prompts" && !await promptPage.canLeave()) return;
     if (!await peekPanel.requestClose() || generation !== navigationGeneration) return;
     if (state.page === "prompts") await promptPage.closeEditor({ force: true });
-    if (state.page === "knowledge") knowledgePage.leave();
-    if (state.page === "bindings") bindingPage.leave();
     pageInitialized = true;
     state.page = name;
 
@@ -143,13 +152,39 @@ import {
     if (name === "system") systemPage.fetch();
     if (name === "prompts") promptPage.fetch();
     if (name === "settings") settingsPage.fetch();
-    if (name === "knowledge") knowledgePage.fetch();
-    if (name === "bindings") bindingPage.fetch();
+    if (name === "profile") {
+      const page = await ensureProfilePage();
+      if (page) await page.fetch();
+    }
+    if (name === "diagnostics") {
+      const page = await ensureDiagnosticsPage();
+      if (page) await page.fetch();
+    }
+  }
+
+  /* 初始化完成后刷新当前页数据（横幅自动收起时调用）。 */
+  function refreshCurrentPage() {
+    if (state.page === "graph") {
+      fetchGraphStats();
+      if (window.ensureGraphScene) window.ensureGraphScene();
+    } else if (state.page === "memory") {
+      memoryPage.fetch();
+    } else if (state.page === "system") {
+      systemPage.fetch();
+    } else if (state.page === "prompts") {
+      promptPage.fetch();
+    } else if (state.page === "settings") {
+      settingsPage.fetch();
+    } else if (state.page === "profile" && lazyPages.profile) {
+      lazyPages.profile.render();
+    } else if (state.page === "diagnostics" && lazyPages.diagnostics) {
+      lazyPages.diagnostics.fetch();
+    }
   }
 
   function normalizeLocale(locale) {
     const lang = String(locale || "").split("-")[0];
-    return ["zh", "en", "ru"].includes(lang) ? lang : "zh";
+    return ["zh", "en", "ru", "ja"].includes(lang) ? lang : "zh";
   }
 
   function getCurrentLanguage() {
@@ -160,8 +195,24 @@ import {
   }
 
   function initSidebar() {
+    const toggle = document.getElementById("sidebar-toggle");
+    function setMenuOpen(open) {
+      toggle.setAttribute("aria-expanded", String(open));
+    }
+    toggle.addEventListener("click", () => setMenuOpen(toggle.getAttribute("aria-expanded") === "false"));
+    toggle.closest(".sidebar").addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && toggle.getAttribute("aria-expanded") === "true") {
+        event.stopPropagation();
+        setMenuOpen(false);
+        toggle.focus();
+      }
+    });
     document.querySelectorAll(".nav-item[data-page]").forEach(item => {
       item.addEventListener("click", () => {
+        if (toggle.offsetWidth) {
+          setMenuOpen(false);
+          toggle.focus();
+        }
         switchPage(item.dataset.page);
       });
     });
@@ -229,6 +280,8 @@ import {
       promptPage.refreshEditorTitle();
     }
     if (state.page === "settings") settingsPage.fetch();
+    if (state.page === "profile" && lazyPages.profile) lazyPages.profile.render();
+    if (state.page === "diagnostics" && lazyPages.diagnostics) lazyPages.diagnostics.render();
 
     const peekPanelEl = document.getElementById("peek-panel");
     const peekVisible = peekPanelEl && peekPanelEl.classList.contains("visible");
@@ -262,6 +315,8 @@ import {
           .map(id => '<option value="' + esc(String(id)) + '"></option>')
           .join("");
       }
+      /* /stats 依赖运行时组件：成功即代表插件已就绪，可立即收起横幅。 */
+      notReadyBanner.hide();
     } catch (e) {
       showToast(e.message || window.t("misc.statsFail"), true);
     }
@@ -272,7 +327,7 @@ import {
      ================================================================ */
   async function init() {
     hydrateIcons();
-    initMotionField();
+    notReadyBanner.init();
     window.LMAppearance.init();
     const context = await api.ready();
 
@@ -293,7 +348,6 @@ import {
     memoryPage.initEventListeners();
     recallPage.initEventListeners();
     systemPage.initEventListeners();
-    knowledgePage.initEventListeners();
     document.getElementById("prompt-retry")?.addEventListener("click", () => promptPage.fetch());
 
     document.getElementById("peek-close").addEventListener("click", () => peekPanel.requestClose());
@@ -308,7 +362,7 @@ import {
       }
     });
     window.addEventListener("beforeunload", event => {
-      if (promptPage.hasUnsavedChanges() || knowledgePage.hasUnsavedChanges() || knowledgePage.busy || peekPanel.hasUnsavedChanges() || memoryPage._bulkBusy || memoryPage._transferBusy) {
+      if (promptPage.hasUnsavedChanges() || peekPanel.hasUnsavedChanges() || settingsPage.hasUnsavedChanges() || (lazyPages.profile && lazyPages.profile.hasUnsavedChanges()) || memoryPage._bulkBusy || memoryPage._transferBusy) {
         event.preventDefault();
         event.returnValue = "";
       }
@@ -324,6 +378,7 @@ import {
      ================================================================ */
   window.lmState = state;
   window.lmShowToast = showToast;
+  window.lmUnwrapResponse = unwrapResponse;
   window.lmSwitchPage = (name) => switchPage(name);
   window.lmOpenPeekNode = (nodeData) => peekPanel.renderNode(nodeData);
   window.lmOpenPeekMemory = (memory) => peekPanel.renderMemory(memory);
@@ -331,53 +386,6 @@ import {
   window.lmFetchGraphStats = fetchGraphStats;
   window.lmRefreshMemories = () => memoryPage.fetch();
   window.lmHydrateIcons = hydrateIcons;
-
-  // 图谱小视图绘制函数（如果需要）
-  window.lmDrawMiniGraph = (canvas, nodes, edges) => {
-    if (!canvas || !nodes || !nodes.length) return;
-
-    const ctx = canvas.getContext("2d");
-    const palette = getComputedStyle(canvas);
-    const W = canvas.width;
-    const H = canvas.height;
-
-    ctx.clearRect(0, 0, W, H);
-
-    // 简单布局算法
-    const positions = nodes.map((node, i) => {
-      const angle = (i / nodes.length) * Math.PI * 2;
-      const r = Math.min(W, H) * 0.3;
-      return {
-        x: W / 2 + r * Math.cos(angle),
-        y: H / 2 + r * Math.sin(angle),
-        node
-      };
-    });
-
-    // 绘制边
-    if (edges && edges.length) {
-      ctx.strokeStyle = palette.getPropertyValue("--text-tertiary").trim();
-      ctx.lineWidth = 1;
-      edges.forEach(edge => {
-        const source = positions.find(p => p.node.id === edge.source || p.node.id === edge.from);
-        const target = positions.find(p => p.node.id === edge.target || p.node.id === edge.to);
-        if (source && target) {
-          ctx.beginPath();
-          ctx.moveTo(source.x, source.y);
-          ctx.lineTo(target.x, target.y);
-          ctx.stroke();
-        }
-      });
-    }
-
-    // 绘制节点
-    positions.forEach(pos => {
-      ctx.fillStyle = palette.getPropertyValue("--accent").trim();
-      ctx.beginPath();
-      ctx.arc(pos.x, pos.y, 4, 0, Math.PI * 2);
-      ctx.fill();
-    });
-  };
 
   // Graph UI registers its DOMContentLoaded initializer before this module.
   // A cached Bridge can resolve immediately, so wait for the canvas to be ready.

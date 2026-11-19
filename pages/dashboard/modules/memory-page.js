@@ -3,8 +3,7 @@
  * 负责记忆列表展示、虚拟滚动、筛选和排序
  */
 
-import { normalizeImportance, esc, statusPill, typeLabel, originLabel } from "./utils.js";
-import { imageStrip, bindImageErrors } from "./comment-images.js";
+import { normalizeImportance, esc, statusPill, typeLabel, originLabel, showToast } from "./utils.js";
 
 export class MemoryPage {
   constructor(state, apiClient, peekPanel) {
@@ -38,10 +37,6 @@ export class MemoryPage {
 
     if (this.state.memory.session) params.session_id = this.state.memory.session;
     if (this.state.memory.keyword) params.keyword = this.state.memory.keyword;
-    if (this.state.memory.person) params.person_id = this.state.memory.person;
-    if (["0", "1", "2", "3"].includes(this.state.memory.sensitivity)) {
-      params.sensitivity = this.state.memory.sensitivity;
-    }
     if (this.state.memory.status && this.state.memory.status !== "all") {
       params.status = this.state.memory.status;
     }
@@ -71,12 +66,12 @@ export class MemoryPage {
         memory_id: item.id,
         doc_id: item.doc_id,
         summary:
-          (item.metadata && item.metadata.persona_summary) ||
           item.summary ||
+          (item.metadata && (item.metadata.persona_summary || item.metadata.canonical_summary)) ||
           item.text ||
           item.content ||
           "",
-        content: item.text || item.content,
+        content: item.summary || item.text || item.content,
         memory_type: (item.metadata && item.metadata.memory_type) || "GENERAL",
         importance: normalizeImportance(item.metadata && item.metadata.importance),
         importance_scale: "display",
@@ -91,9 +86,11 @@ export class MemoryPage {
             : item.updated_at || "--",
         origin: (item.metadata && item.metadata.memory_origin) || "",
         summary_quality: (item.metadata && item.metadata.summary_quality) || "",
-        consolidated_count: (item.metadata && Array.isArray(item.metadata.consolidated_from))
-          ? item.metadata.consolidated_from.length
-          : 0,
+        consolidated_count: item.consolidated_count != null
+          ? Number(item.consolidated_count) || 0
+          : (item.metadata && Array.isArray(item.metadata.consolidated_from))
+            ? item.metadata.consolidated_from.length
+            : 0,
         raw: item,
       }));
       this.state.memory.selectedIds.clear();
@@ -122,7 +119,8 @@ export class MemoryPage {
     const scroll = doc.getElementById("memories-scroll");
     if (feedback) {
       feedback.hidden = !loading && !error;
-      feedback.classList.toggle("is-error", Boolean(error));
+      feedback.classList.toggle("is-loading", loading);
+      feedback.classList.toggle("is-error", Boolean(error) && !loading);
     }
     if (message) message.textContent = loading ? window.t("common.loading") : error;
     if (retry) retry.hidden = !error || loading;
@@ -230,7 +228,7 @@ export class MemoryPage {
         : "";
       const lowQuality = item.summary_quality === "low";
       const originTag = '<span class="origin-tag' + (lowQuality ? " is-low" : "") + '"' + (lowQuality ? ' title="' + esc(window.t("detail.qualityLow")) + '"' : "") + '>' + esc(originLabel(item.origin)) + '</span>';
-      html += '<td class="cell-summary"><div class="memory-summary-with-image">' + imageStrip(item.raw?.metadata, true) + '<div class="memory-summary-copy"><div class="memory-summary-line">' + consBadge + '<button class="memory-open memory-summary-text" type="button" aria-label="' + esc(window.t("table.openMemory", item.memory_id)) + '">' + esc(item.summary || "") + '</button></div><div class="memory-summary-meta">' + originTag + '<span>' + esc(window.t("table.updated", item.updated_at || "--")) + '</span></div></div></div></td>';
+      html += '<td class="cell-summary"><div class="memory-summary-line">' + consBadge + '<button class="memory-open memory-summary-text" type="button" aria-label="' + esc(window.t("table.openMemory", item.memory_id)) + '">' + esc(item.summary || "") + '</button></div><div class="memory-summary-meta">' + originTag + '<span>' + esc(window.t("table.updated", item.updated_at || "--")) + '</span></div></td>';
       html += '<td class="cell-type"><span class="type-tag">' + esc(typeLabel(item.memory_type)) + '</span></td>';
       html += '<td class="cell-importance"><div class="importance-bar"><div class="importance-bar-track">';
       html += '<div class="importance-bar-fill ' + impCls + '" style="width:' + (impNum * 10) + '%"></div></div>';
@@ -241,7 +239,6 @@ export class MemoryPage {
     }
 
     tbody.innerHTML = html + spacerRow(padBottom);
-    bindImageErrors(tbody);
     tbody.style.paddingTop = "0";
     tbody.style.paddingBottom = "0";
     this._measureRowHeight(tbody, rowHeight);
@@ -375,16 +372,16 @@ export class MemoryPage {
       if (deleted !== ids.length) {
         const failedIds = Array.isArray(result.failed_ids) ? result.failed_ids : [];
         const failed = ids.length - deleted;
-        this.showToast(window.t("delete.partialFailed", deleted, failed, failedIds.join(", ") || "--"), true);
+        showToast(window.t("delete.partialFailed", deleted, failed, failedIds.join(", ") || "--"), true);
       } else {
-        this.showToast(window.t("delete.success", deleted));
+        showToast(window.t("delete.success", deleted));
       }
       this.state.memory.selectedIds.clear();
       this.peek.close();
       await this.fetch();
     } catch (error) {
       this.peek.close();
-      this.showToast(error.message || window.t("delete.error"), true);
+      showToast(error.message || window.t("delete.error"), true);
       this.updateSelectionControls();
     } finally {
       this._bulkBusy = false;
@@ -419,16 +416,16 @@ export class MemoryPage {
       const updated = Number(result.updated_count || 0);
       const failed = Number(result.failed_count || 0);
       if (failed > 0) {
-        this.showToast(window.t("batchEdit.partialFailed", updated, failed), true);
+        showToast(window.t("batchEdit.partialFailed", updated, failed), true);
       } else {
-        this.showToast(window.t("batchEdit.success", updated));
+        showToast(window.t("batchEdit.success", updated));
       }
       this.state.memory.selectedIds.clear();
       this.peek.close();
       await this.fetch();
     } catch (error) {
       this.peek.close();
-      this.showToast(error.message || window.t("batchEdit.error"), true);
+      showToast(error.message || window.t("batchEdit.error"), true);
       this.updateSelectionControls();
     } finally {
       this._bulkBusy = false;
@@ -460,7 +457,16 @@ export class MemoryPage {
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
-      this.setTransferStatus(window.t("transfer.exportSuccess", Number(result.memory_count || 0)));
+      const exportedCount = Number(result.memory_count || 0);
+      const availableCount = Number(result.total_available || exportedCount);
+      if (result.truncated) {
+        this.setTransferStatus(
+          window.t("transfer.exportTruncated", exportedCount, availableCount),
+          true
+        );
+      } else {
+        this.setTransferStatus(window.t("transfer.exportSuccess", exportedCount));
+      }
     } catch (error) {
       this.setTransferStatus(error.message || window.t("transfer.failed"), true);
     } finally {
@@ -521,13 +527,15 @@ export class MemoryPage {
       );
       this.peek.close();
       const failed = Number(result.failed_count || 0);
+      const remapped = Number(result.remapped_session_count || 0);
+      const importedText = window.t(
+        "transfer.importSuccess",
+        Number(result.imported_count || 0),
+        Number(result.skipped_duplicate_count || 0),
+        failed
+      );
       this.setTransferStatus(
-        window.t(
-          "transfer.importSuccess",
-          Number(result.imported_count || 0),
-          Number(result.skipped_duplicate_count || 0),
-          failed
-        ),
+        importedText + (remapped > 0 ? window.t("transfer.sessionRemapped", remapped) : ""),
         failed > 0
       );
       await this.fetch();
@@ -551,11 +559,10 @@ export class MemoryPage {
   applyFilters({ reset = false, defer = false } = {}) {
     clearTimeout(this._filterTimer);
     this._fetchGeneration++;
-    const fields = { keyword: "mem-keyword", session: "mem-session", status: "mem-status", type: "mem-type", sort: "mem-sort", sensitivity: "mem-sensitivity", person: "mem-person" };
-    const defaults = { keyword: "", session: "", status: "all", type: "all", sort: "created_desc", sensitivity: "all", person: "" };
+    const fields = { keyword: "mem-keyword", session: "mem-session", status: "mem-status", type: "mem-type", sort: "mem-sort" };
+    const defaults = { keyword: "", session: "", status: "all", type: "all", sort: "created_desc" };
     for (const [key, id] of Object.entries(fields)) {
       const input = document.getElementById(id);
-      if (!input) continue;
       if (reset) input.value = defaults[key];
       this.state.memory[key] = input.value.trim();
     }
@@ -700,16 +707,5 @@ export class MemoryPage {
         this.fetch();
       }
     });
-  }
-
-  /**
-   * 显示 Toast 提示
-   * @param {string} message - 提示消息
-   * @param {boolean} isError - 是否为错误
-   */
-  showToast(message, isError = false) {
-    if (window.lmShowToast) {
-      window.lmShowToast(message, isError);
-    }
   }
 }

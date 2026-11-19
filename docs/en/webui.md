@@ -10,13 +10,15 @@ Open AstrBot WebUI:
 
 AstrBot `4.24.2` or later is recommended. Older versions can still run the plugin, but the dashboard may be unavailable.
 
-The 3D module is preloaded when the page opens; its scene is created only when switching to 3D. AstrBot rewrites the asset URL with its access credentials. Reopen the view after updating the plugin so an old page does not retain an expired asset URL ([#371](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/issues/371)).
+The 3D module is loaded on demand when switching to the 3D view, and its scene is created at that point. AstrBot rewrites the asset URL with its access credentials. Reopen the view after updating the plugin so an old page does not retain an expired asset URL ([#371](https://github.com/lxfight-s-Astrbot-Plugins/astrbot_plugin_livingmemory/issues/371)).
 
 ## Settings
 
 - The page opens with eight common settings; the rest is folded into five categories (memory generation and lifecycle, recall and tools, graph and atoms, access and isolation, system and maintenance) that can be searched, expanded or collapsed all at once. Field labels and hints come from the plugin schema and follow the dashboard language.
 - Saving writes to the plugin configuration. Options used during initialization take full effect after reloading the plugin, while some (such as write-time duplicate merging) apply immediately.
 - The AstrBot plugin config page keeps the model providers, reply language and the required Embedding Provider field.
+
+Select sharing adapter instances under Settings → Access and isolation; session and persona filtering still applies. “Memory ownership” assigns legacy records or transfers an old instance’s records. Ambiguous provenance stays intact until an administrator selects its destination; see [Adapter sharing and existing memories](/en/configuration#adapter-sharing-and-existing-memories).
 
 ## Dashboard areas
 
@@ -27,17 +29,21 @@ The 3D module is preloaded when the page opens; its scene is created only when s
 | Graph view | Browse entities, relationships, and memory connections |
 | System status | Review active, archived, and deleted counts plus graph, atom, importance, and session statistics (sessions ordered by memory count); the consolidation panel carries the run action, and backups are newest first |
 | Prompt management | Browse prompts by category, edit overrides, identify customized templates, and restore or load defaults |
+| User profiles | Browse and edit structured profiles by scope/persona, inspect history, and resolve pending candidates |
+| Diagnostics | Inspect recall traces, channel memories, external API keys and audit log, and LLM usage |
 
 ## Appearance
 
-Open **Appearance** using the palette icon at the bottom of the sidebar (in the bottom navigation on mobile). Four visual styles apply immediately:
+Open **Appearance** using the palette icon at the bottom of the sidebar (in the top menu on mobile) to switch visual styles and customize them:
 
 | Style | Design |
 | --- | --- |
-| Editorial | The original green grid, bold headlines and crisp lines |
-| Studio | Indigo accents, rounded floating cards and horizontal graph metrics |
-| Paper | Warm paper surfaces, serif headings, double rules and reading space |
-| Terminal | Monospace type, cyan accents, sharp borders and graph metrics on the right |
+| macOS 26 | Default style: a floating glass sidebar and translucent window over a wallpaper, concentric corners and the system blue accent |
+| Studio | Indigo accents and larger corners |
+| Paper | Warm paper surfaces, serif headings, square corners and solid surfaces |
+| Terminal | Monospace type, cyan accents, square corners and solid surfaces |
+
+The **Theme** tab adjusts the accent color (preset swatches or any color), wallpaper (Aurora, Dusk, Forest, Graphite, none, or an uploaded image), glass strength, corners, density and font. The **Advanced** tab has a custom CSS box that applies as you type and can override any `--` design variable or component style, plus theme export, import and reset. Glass turns solid when the system requests reduced transparency.
 
 Each style supports Light, Dark and Auto. Auto follows AstrBot, or your device when opened independently. An explicit color mode is not overridden by AstrBot. Preferences are saved in the current browser and survive reloads; when local storage is blocked, they apply only for the current visit. Options support keyboard selection; press Escape to close.
 
@@ -67,6 +73,19 @@ Memory and prompt editors ask how to handle unsaved changes before closing, canc
 
 Recall supports Ctrl / Cmd + Enter. Each result shows the fused final score plus the per-route scores of the retrieval routes that actually matched (document keyword, document vector, graph keyword, graph vector), so you can tell which path recalled a memory. The result header echoes the `k` and session filter that produced it. A new request clears previous results and displays failures explicitly, so old cards cannot be mistaken for the new query's output. The graph toolbar pairs the search box with its action; the session scope input offers suggestions from the current session statistics and applies on Enter or by pressing **Full Graph** again. Both work on mobile.
 
+## User profiles
+
+The Profiles page browses structured user profiles by scope and persona, and supports direct editing and candidate review:
+
+| Area | Purpose |
+| --- | --- |
+| Profile list | Filter by scope and persona; shows version, updated time and pending candidate count |
+| Profile editing | Edit basic / preferences / status / task_preferences fields; preference sections support adding and removing entries, and saving increments the version |
+| History | Inspect version, source, changed fields and a read-only snapshot of older versions |
+| Pending candidates | Review evidence memories and confidence, then accept or reject proposed changes |
+
+Profiles are generated by the memory pipeline. Deleting a profile also deletes its history, so the action requires confirmation. If the page reports that the plugin view does not support PUT/DELETE requests, update AstrBot first.
+
 ## What the graph view is good for
 
 Use the selector at the top of the graph page to switch from the default **2D Plane** to **3D Space**. The independent warm-lit 3D scene hides the page heading and statistics. Left-drag or use one finger to rotate, right-drag to pan, and scroll or pinch to zoom. Clicking a node smoothly moves the camera closer and opens its memories. Click the background to restore the previous view; **Reset view** fits the whole graph. Switching dimensions preserves the data and selection. An independent three-dimensional layout places the nodes; positions do not represent semantic distance and are never saved to memory data.
@@ -89,7 +108,7 @@ Community representatives stay fixed as stellar anchors. Topics prefer the most 
 
 Representative stars have an outer corona. Each source memory rated at least 8/10 prefers a summary node for its pulsing halo and rotating beams, using a fact when no summary exists; entity connection counts do not determine memory value. Star dust provides background density and never participates in counts, picking or retrieval. Overview rotation uses the community-weighted center; focus rotation uses the actual node or selected-memory-node center. Projection offsets reserve room for details without moving the rotation pivot. Pausing motion also pauses corona and pulsar time.
 
-For development, append visual fixtures to an initialized plugin data directory. The command below defaults to 10,000 nodes, 200,000 relations and 1,200 archived synthetic memories, including varied thematic groups, weak bridges and isolates; no embeddings are generated. Reload the plugin and hard-refresh, select `livingmemory:visual:galaxy` in the session field, then load **Full graph**. Existing records remain intact; running the script again appends another fixture.
+For development, append visual fixtures to an initialized plugin data directory. The command below defaults to 10,000 nodes, 200,000 relations and 1,200 isolated synthetic memories scoped to a dedicated session, including varied thematic groups, weak bridges and isolates; no embeddings are generated and they exist only for graph demonstrations. Reload the plugin and hard-refresh, select `livingmemory:visual:galaxy` in the session field, then load **Full graph**. Existing records remain intact; running the script again appends another fixture.
 
 ```bash
 python scripts/seed_visual_graph.py --data-dir "<plugin_data_dir>"
@@ -103,7 +122,7 @@ python scripts/seed_visual_graph.py --data-dir "<plugin_data_dir>"
 | Aging risk | Low-importance relationships that have not been accessed for a long time |
 
 ::: tip
-The graph page shows a constrained subgraph of recent memories by default (node/edge caps apply). **Full Graph** loads all nodes, relations and associated memories in the selected session and persona scope. Full requests no longer truncate at fixed counts; the current display level controls how many links are visible in 3D.
+The graph page shows a constrained subgraph of recent memories by default (node/edge caps apply). **Full Graph** loads every node, relation and associated memory for the selected session and persona scope — including archived memories and their relations (only deleted relations are excluded) — and no longer truncates by node/relation count; the 3D communities and spiral arms are built from these relations. The current display level controls how many links are visible in 3D.
 :::
 
 In 2.7.0-beta.1, zoomed reading, hover and node selection pause ambient movement and stabilize label priority and collision bounds. Settled reading stops idle drawing; overview motion resumes when zoomed out with no hover or selection. Lower-priority labels may be omitted when space is limited; select a node to read its full details.
@@ -116,6 +135,19 @@ Dashboard operations reuse the plugin runtime MemoryEngine and GraphStore, so th
 
 Background index checks and large rebuild progress are currently exposed through `/lmem status`. See [Commands](/en/commands#index-maintenance-states) for states and recovery guidance.
 
+## Diagnostics
+
+The Diagnostics page groups troubleshooting data into four tabs:
+
+| Tab | Purpose |
+| --- | --- |
+| Traces | Inspect recent recall routes, candidate counts, latency, injected content and filter reasons; open a trace detail and look up memory lineage |
+| Channels | List channels that have memories, then drill into one channel and page through its memories |
+| External API | Manage external API keys (the token is shown once on creation), revoke keys, and review the recent audit log |
+| LLM usage | Inspect call counts, token usage, provider distribution, the fallback chain and the per-provider timeout |
+
+Trace retention and persistence are configuration-driven; the page prompts you to enable tracing when it is off. External API key plaintext is shown only once at creation.
+
 ## Memory migration
 
 The memory page supports JSON and CSV:
@@ -124,6 +156,7 @@ The memory page supports JSON and CSV:
 - Native JSON round-trips summaries, scopes, personas, structured metadata, and retained source messages.
 - External JSON may use `content`, `text`, `summary`, or `memory` for summary text. Collections may use `memories`, `long_term_memories`, `short_term_memories`, or conversation maps keyed by session ID.
 - Import always runs a preview first. By default it skips duplicates using summary content + session ID + persona ID; duplicates can be explicitly allowed.
+- Import detects retired platform names: when an export still carries an old platform prefix and the current deployment has a single platform, the session ID is rewritten to that platform (user memory scopes included) so session-filtered recall can find the imported memories; ambiguous platforms are left unchanged and the number of remapped entries is reported.
 - A source-only conversation without a summary makes one LLM call per imported item. Successful imports use the complete configured write pipeline: embeddings are regenerated, while graph and atom indexes are generated when those features are enabled and the imported data qualifies.
 
 One file may contain up to 10,000 memories and must not exceed 50 MiB. Exports can contain sensitive source messages and should be protected like database backups.

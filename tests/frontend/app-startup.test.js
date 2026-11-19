@@ -25,9 +25,11 @@ test("app waits for the graph DOM initializer before contacting a ready Bridge",
     SystemPage: PageStub,
     PromptPage: PageStub,
     SettingsPage: PageStub,
-    KnowledgePage: PageStub,
-    BindingPage: PageStub,
-    esc() {}, statusPill() {}, nodeBadge() {},
+    NotReadyBanner: class {
+      init() {}
+      show() {}
+    },
+    esc() {}, statusPill() {}, nodeBadge() {}, unwrapResponse() {},
     window: { matchMedia: () => ({ matches: true }), LMAppearance: { init() {} } },
     document: {
       // Static modules execute in the interactive state, before DOMContentLoaded.

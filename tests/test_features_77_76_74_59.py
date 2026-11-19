@@ -18,6 +18,7 @@ from astrbot_plugin_livingmemory.core.command_handler import CommandHandler
 from astrbot_plugin_livingmemory.core.managers.conversation_manager import (
     ConversationManager,
 )
+from astrbot_plugin_livingmemory.core.base.exceptions import LowQualityMemoryError
 from astrbot_plugin_livingmemory.core.models.conversation_models import Message
 from astrbot_plugin_livingmemory.core.processors.memory_processor import MemoryProcessor
 from astrbot_plugin_livingmemory.core.retrieval.vector_retriever import VectorRetriever
@@ -183,14 +184,6 @@ class _MockEvent:
 
     def get_extra(self, key, default=None):
         return default
-
-
-@pytest.mark.asyncio
-async def test_summarize_no_memory_processor_returns_error():
-    """handle_summarize should return an error when _memory_processor is None."""
-    handler = _make_command_handler(memory_processor=None)
-    msgs = [m async for m in handler.handle_summarize(_MockEvent())]
-    assert any("未初始化" in m for m in msgs)
 
 
 @pytest.mark.asyncio
@@ -758,7 +751,7 @@ async def test_group_memory_format_contains_nicknames():
 
 @pytest.mark.asyncio
 async def test_group_memory_quality_low_for_group_member_generic_term():
-    """summary containing '群成员' should be flagged as low quality."""
+    """summary containing '群成员' should be rejected as low quality."""
     llm = _DummyLLMProvider(
         """{
             "summary": "群成员讨论了一些话题",
@@ -771,10 +764,9 @@ async def test_group_memory_quality_low_for_group_member_generic_term():
     )
     processor = MemoryProcessor(llm_provider=llm, context=None)
 
-    _, metadata, _ = await processor.process_conversation(
-        messages=_make_group_messages(),
-        is_group_chat=True,
-        persona_id=None,
-    )
-
-    assert metadata.get("summary_quality") == "low"
+    with pytest.raises(LowQualityMemoryError):
+        await processor.process_conversation(
+            messages=_make_group_messages(),
+            is_group_chat=True,
+            persona_id=None,
+        )

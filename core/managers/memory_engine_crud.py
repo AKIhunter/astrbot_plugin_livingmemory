@@ -1,14 +1,10 @@
-# one_id 核心接入：读取限制先于截断，写入保留原始来源。
-"""
-MemoryEngine 的 MemoryEngineCrudMixin 拆分模块
-自动从 core/managers/memory_engine.py 拆分，保持行为不变
-"""
+"""记忆写入、更新、删除与来源存储。"""
 
 import asyncio
 import json
-import os
+import re
 import time
-from dataclasses import replace
+from collections import OrderedDict
 from typing import Any
 
 import aiosqlite
@@ -16,55 +12,53 @@ import aiosqlite
 from astrbot.api import logger
 
 from ...storage.atom_store import AtomStore
-from ..identity import (
-    audience_allows, build_identity_from_refs, infer_audience, parse_session_origin,
-    sensitivity_level, legacy_shared_scope_selectors, legacy_shared_scope_allows,
-    shared_record_identity_allows,
-)
-from ..memory_transfer import memory_import_key
-from ..privacy import apply_privacy, decrypt_text, restore_private_fields
 from ..memory_scope import (
-    adapter_sql,
-    adapter_visible,
     current_adapter_access,
     infer_adapter_id,
 )
-from ..retrieval.vector_search import retrieve_documents
-from ..identity_access import identity_access, current_identity_access, identity_visible, identity_sql
 from ..processors.atom_classifier import classify_atoms
 from ..retrieval.hybrid_retriever import HybridResult
-from ..retrieval.route_execution import search_route
 from ..utils.json_utils import safe_json_dict
-from ..utils.number_utils import clamp_float, safe_float
+from ..utils.number_utils import clamp_float
 from .agentic_recall_types import AgenticRecallOutcome as AgenticRecallOutcome
+
+# 合并后的正文上限：两段摘要拼接后的长度上限，超过则只保留更完整的一段，
+# 避免同一记忆在多轮合并后无限膨胀（会放大 embedding/FTS 写入成本）。
+_MERGED_CONTENT_MAX_CHARS = 1200
+# 句子级切分：中英文句末标点与换行；保留标点由正则后行断言完成。
+_SENTENCE_BOUNDARY = re.compile(r"(?<=[。！？!?；;\n])")
 
 
 class MemoryEngineCrudMixin:
-    """MemoryEngine 拆分模块：MemoryEngineCrudMixin
+    """MemoryEngine 的 MemoryEngineCrudMixin 分组。
 
-    下述类级注解声明本模块依赖的宿主共享状态（由 ``MemoryEngine.__init__`` /
-    ``initialize`` 赋值，见 core/managers/memory_engine.py）。仅作类型约束，
-    不在此赋默认值——宿主是共享状态的唯一属主。
+    宿主共享状态由 ``MemoryEngine`` 独占持有，本模块只通过 self 访问。
     """
 
-    # 访问统计合并窗口：窗口内的多次召回合并为一次 UPDATE
-    _ACCESS_UPDATE_DEBOUNCE_SECONDS = 3.0
-
-    # 宿主共享状态契约
+    # 宿主共享状态契约（由 MemoryEngine.__init__ / initialize 赋值）
     db_connection: aiosqlite.Connection | None
     config: dict[str, Any]
+    db_path: str
     faiss_db: Any
     atom_enabled: bool
     atom_store: AtomStore | None
     atom_retriever: Any | None
     vector_retriever: Any | None
+    bm25_retriever: Any | None
     hybrid_retriever: Any | None
     index_writer: Any | None
     dual_route_retriever: Any | None
     graph_memory_manager: Any | None
+    graph_store: Any | None
+    _search_cache_enabled: bool
+    _search_cache_ttl: float
+    _search_cache_max_size: int
+    _search_cache_generation: int
+    _search_cache: OrderedDict[tuple[Any, ...], tuple[float, list[HybridResult]]]
     _access_update_pending: set[int]
     _access_atom_update_pending: set[int]
     _access_flush_task: asyncio.Task | None
+    index_maintenance_status: dict[str, Any]
 
     async def add_memory(
         self,
@@ -76,6 +70,8 @@ class MemoryEngineCrudMixin:
         atoms: list | None = None,
         preserve_create_time: bool = False,
         source_messages: list[dict[str, Any]] | None = None,
+        *,
+        embedding: list[float] | None = None,
     ) -> int:
         """添加新记忆。
 
@@ -88,6 +84,7 @@ class MemoryEngineCrudMixin:
             atoms: 记忆原子列表。
             preserve_create_time: 物理替换时保留原记忆的时间轴位置。
             source_messages: 原文消息。
+            embedding: 可选预计算向量（写入路径复用去重阶段的 embedding）。
 
         Returns:
             int: 记忆 ID（doc_id）。
@@ -100,22 +97,6 @@ class MemoryEngineCrudMixin:
             raise ValueError("记忆内容不能为空")
         if self.index_writer is None:
             raise RuntimeError("索引写入器未初始化")
-
-        # 阶段 1：敏感字段在写入前统一落库。等级 >=2 时索引只收泛化文本，
-        # 加密原文只放 metadata，不进入向量库。
-        metadata = dict(metadata or {})
-        metadata = await self.enrich_identity_metadata(metadata)
-        metadata["audience"] = infer_audience({"session_id": session_id, **metadata})
-        privacy = apply_privacy(
-            content,
-            metadata,
-            os.path.dirname(str(self.db_path or ".")),
-            audience=str((metadata or {}).get("audience") or ""),
-            atoms=atoms,
-        )
-        content = privacy.index_text
-        metadata = privacy.metadata
-        atoms = privacy.atoms
 
         full_metadata = self._build_memory_metadata(
             session_id=session_id,
@@ -136,24 +117,17 @@ class MemoryEngineCrudMixin:
                 self.config.get("adapter_instances"),
             )
         )
-        doc_id = await self.index_writer.add_memory(content, full_metadata)
-        try:
-            await self._write_memory_atoms(
-                doc_id, full_metadata.get("session_id"), full_metadata.get("persona_id"),
-                atoms, full_metadata.get("adapter_id"),
-            )
-        except (Exception, asyncio.CancelledError):
-            # 原子写入失败时父记忆已落索引；补偿删除，避免失败请求留下半写记录。
-            await asyncio.shield(self.delete_memory(doc_id))
-            raise
+        doc_id = await self.index_writer.add_memory(
+            content, full_metadata, embedding=embedding
+        )
+        await self._write_memory_atoms(
+            doc_id, session_id, persona_id, atoms, full_metadata.get("adapter_id")
+        )
         await self._index_memory_graph(doc_id, content, full_metadata, atoms)
         await self._persist_memory_source(doc_id, source_messages)
-        store = getattr(self, "identity_store", None)
-        if store is not None and not await store.is_context_current(full_metadata):
-            # 宿主写索引含异步操作；提交期间关联变化时补偿新增记录，拒绝旧总结。
-            await self.delete_memory(doc_id)
-            from ...storage.oneid_store import IdentityContextChanged
-            raise IdentityContextChanged("写入期间身份变化，请重新生成总结")
+        superseded_ids = full_metadata.get("superseded_memory_ids")
+        if superseded_ids:
+            await self.mark_memories_superseded(superseded_ids, doc_id)
         self._invalidate_search_cache()
         return doc_id
 
@@ -182,14 +156,6 @@ class MemoryEngineCrudMixin:
         # 先合并外部 metadata，再确保时间字段不被覆盖
         if metadata:
             full_metadata.update(metadata)
-        # 与生产 2.9.0 一致：写入当前真实适配器，历史仅按可证明来源派生。
-        access = current_adapter_access.get()
-        if access is not None:
-            full_metadata["adapter_id"] = access.adapter_id
-        elif not full_metadata.get("adapter_id"):
-            adapter_id = infer_adapter_id(full_metadata, source_messages or ())
-            if adapter_id:
-                full_metadata["adapter_id"] = adapter_id
         if source_messages:
             full_metadata["has_source"] = True
             full_metadata["source_message_count"] = len(source_messages)
@@ -227,8 +193,8 @@ class MemoryEngineCrudMixin:
             return
         prepared_atoms = []
         for atom in atoms:
-            atom.session_id = session_id
-            atom.persona_id = persona_id
+            atom.session_id = atom.session_id or session_id
+            atom.persona_id = atom.persona_id or persona_id
             atom.metadata["adapter_id"] = adapter_id
             atom.parent_memory_id = doc_id
             prepared_atoms.append(atom)
@@ -299,1061 +265,6 @@ class MemoryEngineCrudMixin:
                     now,
                 ),
             )
-
-    async def get_memory_source(self, memory_id: int) -> list[dict[str, Any]]:
-        """Return structured source messages for one memory."""
-        if (
-            (current_adapter_access.get() is not None or current_identity_access.get() is not None)
-            and await self.get_memory(memory_id) is None
-        ):
-            return []
-        if self.db_connection is None:
-            return []
-        cursor = await self.db_connection.execute(
-            "SELECT source_json FROM memory_sources WHERE memory_id = ?",
-            (int(memory_id),),
-        )
-        row = await cursor.fetchone()
-        if not row:
-            return []
-        try:
-            value = json.loads(row[0])
-        except (json.JSONDecodeError, TypeError):
-            return []
-        access = current_identity_access.get()
-        if access is not None and not await access.current():
-            return []
-        return value if isinstance(value, list) else []
-
-    async def get_memory_transfer_records(
-        self, memory_ids: list[int] | None = None
-    ) -> list[dict[str, Any]]:
-        """Return portable memory records without retrieval-index internals."""
-        if self.db_connection is None:
-            return []
-
-        normalized_ids: list[int] | None = None
-        if memory_ids is not None:
-            normalized_ids = list(dict.fromkeys(int(item) for item in memory_ids))
-            if not normalized_ids:
-                return []
-
-        async def _fetch_rows(batch: list[int] | None):
-            params: list[Any] = []
-            ownership, ownership_params = adapter_sql("d.metadata")
-            where_clause = f"WHERE {ownership}"
-            params.extend(ownership_params)
-            identity_filter, identity_params = identity_sql("d.id")
-            where_clause += f" AND {identity_filter}"
-            params.extend(identity_params)
-            if batch is not None:
-                placeholders = ",".join("?" * len(batch))
-                where_clause += f" AND d.id IN ({placeholders})"
-                params.extend(batch)
-            cursor = await self.db_connection.execute(
-                f"""
-            SELECT d.id, d.text, d.metadata, d.created_at, d.updated_at,
-                   s.source_json
-            FROM documents AS d
-            LEFT JOIN memory_sources AS s ON s.memory_id = d.id
-            {where_clause}
-            ORDER BY d.id ASC
-            """,
-                params,
-            )
-            return await cursor.fetchall()
-
-        if normalized_ids is None:
-            rows = await _fetch_rows(None)
-        else:
-            rows = []
-            for offset in range(0, len(normalized_ids), 500):
-                rows.extend(await _fetch_rows(normalized_ids[offset : offset + 500]))
-            rows.sort(key=lambda row: int(row["id"]))
-        records: list[dict[str, Any]] = []
-
-        def _build_records() -> list[dict[str, Any]]:
-            # 逐行 JSON 解析属于 CPU 密集工作，整体在 to_thread 中执行
-            for row in rows:
-                metadata = safe_json_dict(row["metadata"])
-                source_messages: list[dict[str, Any]] = []
-                if row["source_json"]:
-                    try:
-                        parsed_source = json.loads(row["source_json"])
-                    except (json.JSONDecodeError, TypeError):
-                        parsed_source = []
-                    if isinstance(parsed_source, list):
-                        source_messages = parsed_source
-                records.append(
-                    {
-                        "original_id": int(row["id"]),
-                        "content": str(row["text"] or ""),
-                        "importance": clamp_float(
-                            metadata.get("importance"), default=0.5
-                        ),
-                        "session_id": metadata.get("session_id"),
-                        "persona_id": metadata.get("persona_id"),
-                        "metadata": metadata,
-                        "source_messages": source_messages,
-                        "storage_created_at": row["created_at"],
-                        "storage_updated_at": row["updated_at"],
-                    }
-                )
-            return records
-
-        await asyncio.to_thread(_build_records)
-        access = current_identity_access.get()
-        if access is not None and not await access.current():
-            return []
-        return records
-
-    async def get_memory_import_keys(self) -> set[tuple[str, str, str]]:
-        """Return duplicate keys for existing memories."""
-        if self.db_connection is None:
-            return set()
-        # 只取去重键所需的列，避免把整份 metadata 拉进内存
-        cursor = await self.db_connection.execute(
-            "SELECT text, "
-            "CASE WHEN json_valid(metadata) "
-            "THEN json_extract(metadata, '$.session_id') END AS session_id, "
-            "CASE WHEN json_valid(metadata) "
-            "THEN json_extract(metadata, '$.persona_id') END AS persona_id "
-            "FROM documents"
-        )
-        rows = await cursor.fetchall()
-
-        def _compute_keys() -> set[tuple[str, str, str]]:
-            return {
-                memory_import_key(
-                    str(row["text"] or ""),
-                    row["session_id"],
-                    row["persona_id"],
-                )
-                for row in rows
-            }
-
-        return await asyncio.to_thread(_compute_keys)
-
-    async def search_memories_scoped(
-        self, query: str, *, session_id: str, persona_id: str, k: int = 4,
-    ) -> list[dict]:
-        """统一入口专用：精确双重隔离，不迁移旧会话、不补全近期记忆、不缓存正文。"""
-        if not query.strip() or not session_id or not persona_id:
-            raise ValueError("检索必须指定会话和人格")
-        if session_id.startswith("livingmemory:") or "*" in session_id or "*" in persona_id:
-            raise ValueError("统一检索不支持合并范围")
-        if self.hybrid_retriever is None:
-            raise RuntimeError("检索器未就绪")
-        platform, kind, scene_id = parse_session_origin(session_id)
-        identity = build_identity_from_refs(
-            platform=platform, kind=kind, scene_id=scene_id,
-            origin_session_id=session_id, persona_id=persona_id,
-        )
-        results = await self.hybrid_retriever.search(
-            query, max(1, min(k, 4)), session_id, persona_id
-        )
-        checked = []
-        for result in results:
-            row = await self.get_memory(result.doc_id)
-            if not row:
-                continue
-            md = safe_json_dict(row.get("metadata"))
-            if (
-                md.get("session_id") != session_id
-                or md.get("persona_id") != persona_id
-                or md.get("status") != "active"
-                or row.get("text") != result.content
-                or not audience_allows(md, identity)
-            ):
-                continue
-            checked.append(replace(result, metadata=md))
-        checked = self._filter_by_retrieval_policy(await self._apply_atom_policy(checked))
-        return [
-            {"source": "experience", "memory_id": r.doc_id, "content": r.content}
-            for r in checked[:max(1, min(k, 4))]
-        ]
-
-    async def search_memories(
-        self,
-        query: str,
-        k: int = 5,
-        session_id: str | None = None,
-        persona_id: str | None = None,
-        *,
-        allow_legacy_migration: bool = True,
-    ) -> list[HybridResult]:
-        """
-        检索相关记忆
-
-        Args:
-            query: 查询字符串
-            k: 返回数量
-            session_id: 会话ID过滤(可选,应传入unified_msg_origin完整格式)
-            persona_id: 人格ID过滤(可选)
-
-        Returns:
-            List[HybridResult]: 检索结果列表
-        """
-        if not query or not query.strip():
-            return []
-
-        cache_key = self._search_cache_key(query, k, session_id, persona_id)
-        cached_results = self._get_cached_search_results(cache_key)
-        if cached_results is not None:
-            access = current_identity_access.get()
-            if access is not None and not await access.current():
-                return []
-            cached_results = [row for row in cached_results if identity_visible(row.doc_id)]
-            cached_results = await self._apply_atom_policy(cached_results)
-            await self._update_access_times_internal(
-                [result.doc_id for result in cached_results],
-                [
-                    atom_id
-                    for result in cached_results
-                    for atom_id in result.metadata.get("retrieved_atom_ids", [])
-                ],
-            )
-            if access is not None:
-                if not await access.current():
-                    return []
-                cached_results = [replace(row, metadata={**row.metadata, "_identity_revision": access.revision})
-                                  for row in cached_results if identity_visible(row.doc_id)]
-            return cached_results
-
-        # 如果session_id是unified_msg_origin格式，自动触发旧数据迁移
-        if (
-            allow_legacy_migration
-            and session_id
-            and ":" in session_id
-            and not session_id.startswith("livingmemory:")
-        ):
-            # 异步触发迁移，不阻塞查询
-            self._create_tracked_task(self._migrate_session_data_if_needed(session_id))
-
-        # 【关键修改】不再提取UUID，直接使用完整的unified_msg_origin进行匹配
-        # 因为现在数据库中存储的就是完整格式
-        # session_id 和 persona_id 保持原样传递给检索器
-
-        # 执行混合检索 / 双路检索
-        if self.dual_route_retriever is not None:
-            results = await self.dual_route_retriever.search(
-                query,
-                k,
-                session_id,
-                persona_id,
-            )
-        else:
-            if self.hybrid_retriever is None:
-                raise RuntimeError("混合检索器未初始化")
-            results = await self.hybrid_retriever.search(
-                query, k, session_id, persona_id
-            )
-
-        if self.atom_retriever is not None:
-            atom_results, _ = await search_route(
-                "atoms",
-                self.atom_retriever.search(query, k * 2, session_id, persona_id),
-            )
-            existing_ids = {result.doc_id for result in results}
-            scores = {}
-            for atom in atom_results:
-                if atom.parent_memory_id not in existing_ids:
-                    scores[atom.parent_memory_id] = max(
-                        scores.get(atom.parent_memory_id, 0), atom.final_score
-                    )
-            if scores:
-                documents = await retrieve_documents(
-                    self.faiss_db,
-                    metadata_filters={}, ids=list(scores), limit=len(scores)
-                )
-                for document in documents:
-                    metadata = safe_json_dict(document.get("metadata"))
-                    if (
-                        session_id is not None
-                        and metadata.get("session_id") != session_id
-                    ):
-                        continue
-                    if (
-                        persona_id is not None
-                        and metadata.get("persona_id") != persona_id
-                    ):
-                        continue
-                    score = scores[int(document["id"])]
-                    results.append(
-                        HybridResult(
-                            doc_id=int(document["id"]),
-                            final_score=score,
-                            rrf_score=0,
-                            bm25_score=None,
-                            vector_score=None,
-                            content=document["text"],
-                            metadata=metadata,
-                            score_breakdown={"atom_score": score},
-                        )
-                    )
-                results.sort(key=lambda result: result.final_score, reverse=True)
-
-        results = await self._apply_atom_policy(results)
-        results = self._filter_by_retrieval_policy(results)
-        resolved_ids = {result.doc_id for result in results}
-        results = await self._merge_recent_memories(
-            results,
-            k,
-            session_id,
-            persona_id,
-        )
-        # 只对合并进来的新候选做原子策略解析，避免重复查询已解析的文档
-        results = await self._apply_atom_policy(results, skip_doc_ids=resolved_ids)
-
-        # 访问统计合并到窗口内异步写，不阻塞返回
-        if results:
-            await self._update_access_times_internal(
-                [r.doc_id for r in results],
-                [
-                    atom_id
-                    for result in results
-                    for atom_id in result.metadata.get("retrieved_atom_ids", [])
-                ],
-            )
-
-        self._set_cached_search_results(cache_key, results)
-        access = current_identity_access.get()
-        if access is not None:
-            if not await access.current():
-                return []
-            results = [replace(row, metadata={**row.metadata, "_identity_revision": access.revision})
-                       for row in results if identity_visible(row.doc_id)]
-        return results
-
-    async def _shared_legacy_scopes(
-        self, identity: dict[str, Any], persona_id: str | None,
-    ) -> list[str]:
-        """参数化枚举有账号证据的旧范围；缺表/不可读时仅保留原有精确范围。"""
-        selectors = legacy_shared_scope_selectors(identity)
-        if not selectors or self.db_connection is None:
-            return []
-        selectors = [
-            (value, prefix) for value, prefix in selectors
-            if not any(other != value and is_prefix and value.startswith(other)
-                       for other, is_prefix in selectors)
-        ]
-        scopes = []
-        for value, prefix in selectors:
-            # LIKE中的用户账号字符必须转义，避免下划线/百分号扩大匹配。
-            pattern = value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            parameters = [pattern + "%" if prefix else value]
-            operator = "LIKE ? ESCAPE '\\'" if prefix else "= ?"
-            condition = ""
-            if persona_id is not None:
-                condition = " AND json_extract(metadata, '$.persona_id') = ?"
-                parameters.append(persona_id)
-            try:
-                async with self.db_connection.execute(
-                    "SELECT metadata FROM documents WHERE json_valid(metadata) "
-                    "AND json_extract(metadata, '$.status') = 'active' "
-                    f"AND json_extract(metadata, '$.session_id') {operator}{condition}",
-                    parameters,
-                ) as cursor:
-                    async for row in cursor:
-                        metadata = safe_json_dict(row[0])
-                        if legacy_shared_scope_allows(metadata, identity):
-                            scopes.append(metadata["session_id"])
-            except aiosqlite.Error as exc:
-                logger.warning("[Audience] 旧范围不可读取，保留原精确范围: %s", type(exc).__name__)
-                return []
-        return list(dict.fromkeys(scopes))
-
-    async def search_memories_for_identity(
-        self,
-        query: str,
-        *,
-        identity: dict[str, Any],
-        persona_id: str | None = None,
-        k: int = 4,
-    ) -> list[HybridResult]:
-        """统一身份入口：按 person 范围 + 旧会话 legacy_scopes 双读，再做受众过滤。
-
-        - 每个范围都是具体 scope，不传空值，因此不会退化成全库检索。
-        - 旧记录通过 ``legacy_scopes``（当前 unified_msg_origin）按来源读出。
-        - 私聊事实不会进入群/公开场景：audience_allows 在合并前逐条判断。
-        """
-        if not query or not query.strip() or not isinstance(identity, dict):
-            return []
-        from contextlib import nullcontext
-        from ...storage.oneid_store import IdentityContextChanged
-        try:
-            access = await self.prepare_identity_recall(identity, persona_id)
-        except IdentityContextChanged:
-            return []
-        with identity_access(access) if access is not None else nullcontext():
-            results = await self._search_memories_for_identity(query, identity, persona_id, k)
-            if access is not None:
-                if not await access.current():
-                    return []
-                results = [replace(row, metadata={**row.metadata, "_identity_revision": access.revision})
-                           for row in results if identity_visible(row.doc_id)]
-            return results
-
-    async def _search_memories_for_identity(self, query, identity, persona_id, k):
-        # 阶段 1 回写：同一人物已绑定的其他账号范围也纳入双读（仍逐条过受众过滤）。
-        scopes = [
-            identity.get("scope") or "",
-            *(identity.get("person_scopes") or []),
-            *(identity.get("legacy_scopes") or []),
-        ]
-        original_scopes = set(scopes)
-        scopes.extend(await self._shared_legacy_scopes(identity, persona_id))
-        scopes = list(dict.fromkeys(scope for scope in scopes if str(scope or "").strip()))
-        if not scopes:
-            return []
-        merged: dict[int, HybridResult] = {}
-        for scope in scopes:
-            results = await self.search_memories(
-                query=query,
-                k=max(1, k * 2),
-                session_id=str(scope),
-                persona_id=persona_id,
-                allow_legacy_migration=False,
-            )
-            for result in results or []:
-                # 缓存、近期补全及原子路由都不是授权源；回查当前行防止旧标签放行。
-                row = await self.get_memory(result.doc_id)
-                metadata = safe_json_dict(row.get("metadata")) if row else {}
-                if (
-                    metadata.get("session_id") != scope
-                    or (persona_id is not None and metadata.get("persona_id") != persona_id)
-                    or metadata.get("status") != "active"
-                    or not audience_allows(metadata, identity)
-                    or (identity.get("scene_kind") == "group"
-                        and not shared_record_identity_allows(metadata, identity))
-                    or (scope not in original_scopes
-                        and not legacy_shared_scope_allows(metadata, identity))
-                ):
-                    continue
-                # 原子内容也可能来自缓存，必须重新读取当前父子记录再拼装。
-                if result.metadata.get("retrieved_atom_ids"):
-                    refreshed = await self._apply_atom_policy([
-                        replace(result, content=row["text"], metadata=metadata)
-                    ])
-                    if not refreshed:
-                        continue
-                    result = refreshed[0]
-                elif row.get("text") != result.content:
-                    # 与 scoped 入口保持一致：持久正文变更后拒绝返回旧缓存正文。
-                    continue
-                result = replace(result, metadata={**result.metadata, **metadata})
-                current = merged.get(result.doc_id)
-                if current is None or result.final_score > current.final_score:
-                    merged[result.doc_id] = result
-        ordered = sorted(merged.values(), key=lambda item: item.final_score, reverse=True)
-        return ordered[:max(1, k)]
-
-    async def _apply_atom_policy(self, results, skip_doc_ids: set[int] | None = None):
-        """Resolve atom-backed recall content from current lifecycle state.
-
-        生命周期沿用 `_agentic_live_rows`，另取子项归属与当前父记录核对。
-        不改变当前关闭的 Beta 自主召回链路。
-
-        Args:
-            results: Document candidates, including cached or recent results.
-            skip_doc_ids: Document ids already resolved in this recall; they are
-                appended unchanged so the second merge pass does not re-query atoms.
-
-        Returns:
-            Candidates containing only live facts; fully expired parents are omitted.
-        """
-        if not results or not self.atom_enabled or self.atom_store is None:
-            return results
-        skip = skip_doc_ids or set()
-        pending = [result for result in results if result.doc_id not in skip]
-        grouped = {}
-        ids = list(dict.fromkeys(result.doc_id for result in pending))
-        if ids and await self._agentic_has_atom_table():
-            for start in range(0, len(ids), 500):
-                batch = ids[start:start + 500]
-                async with self.db_connection.execute(
-                    "SELECT id, parent_memory_id, content, status, expires_at, "
-                    "session_id, persona_id, metadata FROM memory_atoms "
-                    f"WHERE parent_memory_id IN ({','.join('?' for _ in batch)}) ORDER BY id",
-                    batch,
-                ) as cursor:
-                    for row in await cursor.fetchall():
-                        grouped.setdefault(int(row[1]), []).append(row)
-        filtered = []
-        for result in results:
-            if result.doc_id in skip:
-                filtered.append(result)
-                continue
-            atoms = grouped.get(result.doc_id)
-            if atoms is None and not result.metadata.get("atom_types"):
-                filtered.append(result)
-                continue
-            parent = await self.get_memory(result.doc_id)
-            if not parent:
-                continue
-            parent_metadata = safe_json_dict(parent.get("metadata"))
-            active = [
-                row for row in self._agentic_live_rows(atoms or [])
-                if row[5] == parent_metadata.get("session_id")
-                and row[6] == parent_metadata.get("persona_id")
-                and (safe_json_dict(row[7]).get("adapter_id") or "")
-                == (parent_metadata.get("adapter_id") or "")
-            ]
-            if not active:
-                continue
-            filtered.append(
-                replace(
-                    result,
-                    content="\n".join(dict.fromkeys(str(row[2]) for row in active)),
-                    metadata={
-                        **result.metadata,
-                        "retrieved_atom_ids": [int(row[0]) for row in active],
-                    },
-                )
-            )
-        return filtered
-
-    async def get_memory(self, memory_id: int) -> dict[str, Any] | None:
-        """
-        根据ID获取记忆
-
-        Args:
-            memory_id: 记忆ID
-
-        Returns:
-            Optional[Dict]: 记忆数据,包含text和metadata
-        """
-        # 从faiss_db的document_storage获取文档
-        try:
-            # 使用 get_documents (复数) 并传入 ids 参数
-            docs = await retrieve_documents(
-                self.faiss_db,
-                metadata_filters={}, ids=[memory_id], limit=1
-            )
-
-            if not docs or len(docs) == 0:
-                return None
-
-            doc = docs[0]
-            return {
-                "id": doc["id"],
-                "text": doc["text"],
-                "metadata": doc["metadata"],
-            }
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("[MemoryEngine] 获取记忆详情失败", exc_info=True)
-            return None
-
-    async def get_memory_record(self, memory_id: int) -> dict[str, Any] | None:
-        """
-        读取记忆的原始文档记录（供管理页面展示/编辑前快照使用）。
-
-        与 get_memory() 不同，本方法直接读取 documents 表，
-        返回 doc_id/created_at/updated_at 等原始列，metadata 保持原始字符串。
-
-        Args:
-            memory_id: 记忆ID(documents.id)
-
-        Returns:
-            Optional[Dict]: 原始记录字典，不存在时返回 None
-        """
-        if self.db_connection is None:
-            logger.warning("[MemoryEngine] 数据库连接未初始化，无法读取记忆记录")
-            return None
-        access = current_identity_access.get()
-        if not identity_visible(memory_id) or (access is not None and not await access.current()):
-            return None
-        try:
-            cursor = await self.db_connection.execute(
-                """
-                SELECT id, doc_id, text, metadata, created_at, updated_at
-                FROM documents
-                WHERE id = ?
-                """,
-                (memory_id,),
-            )
-            row = await cursor.fetchone()
-            if not row or not adapter_visible(safe_json_dict(row["metadata"])):
-                return None
-            if access is not None and not await access.current():
-                return None
-            return {
-                "id": row["id"],
-                "doc_id": row["doc_id"],
-                "text": row["text"],
-                "metadata": row["metadata"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            }
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("[MemoryEngine] 读取记忆记录失败", exc_info=True)
-            return None
-
-    async def list_memories_page(
-        self,
-        *,
-        session_id: str | None = None,
-        keyword: str = "",
-        status: str = "all",
-        memory_type: str | None = None,
-        sort_key: str = "created_desc",
-        page: int = 1,
-        page_size: int = 20,
-        sensitivity: int | None = None,
-        person_id: str | None = None,
-    ) -> dict[str, Any]:
-        """
-        分页列出记忆（供管理页面使用），支持会话/状态/类型/关键词过滤与排序。
-
-        过滤/排序表达式必须与 documents 上的表达式索引逐字匹配
-        （idx_doc_memory_type / idx_doc_status / idx_doc_create_time），
-        不得用 CASE WHEN json_valid 包装，否则索引失效退化为全表扫描。
-
-        Args:
-            session_id: 会话ID过滤
-            keyword: 关键词过滤（纯数字时同时匹配记忆ID）
-            status: 状态过滤（all/active/archived）
-            memory_type: 记忆类型过滤（GENERAL/FACT/...）
-            sort_key: 排序键，不在白名单内时回退为 created_desc
-            page: 页码（从1开始）
-            page_size: 每页数量
-
-        Returns:
-            Dict: 包含 items/total/page/page_size/has_more/sort 的字典
-
-        Raises:
-            RuntimeError: 数据库连接未初始化时抛出
-        """
-        if self.db_connection is None:
-            raise RuntimeError("数据库连接未初始化")
-
-        offset = (max(1, page) - 1) * page_size
-        ownership, ownership_params = adapter_sql("metadata")
-        where_clauses: list[str] = [ownership]
-        params: list[Any] = list(ownership_params)
-        identity_filter, identity_params = identity_sql("id")
-        where_clauses.append(identity_filter)
-        params.extend(identity_params)
-        # 参数化筛选与真实分页共用同一谓词，不能先分页再在前端过滤。
-        from ..person_query import install_sensitivity, person_predicate
-        if sensitivity is not None:
-            if type(sensitivity) is not int or sensitivity not in range(4):
-                raise ValueError("敏感等级必须是0–3")
-            await install_sensitivity(self.db_connection)
-            where_clauses.append("lm_sensitivity(metadata) = ?")
-            params.append(sensitivity)
-        if person_id:
-            clause, bound_params = await person_predicate(self.db_connection, person_id)
-            where_clauses.append(clause)
-            params.extend(bound_params)
-        type_expr = (
-            "UPPER(COALESCE(json_extract(metadata, '$.memory_type'), 'GENERAL'))"
-        )
-
-        if session_id:
-            where_clauses.append("json_extract(metadata, '$.session_id') = ?")
-            params.append(session_id)
-
-        if status and status != "all":
-            where_clauses.append(
-                "COALESCE(json_extract(metadata, '$.status'), 'active') = ?"
-            )
-            params.append(status)
-
-        if memory_type:
-            where_clauses.append(f"{type_expr} = ?")
-            params.append(memory_type.upper())
-
-        if keyword:
-            keyword_like = f"%{keyword}%"
-            if keyword.isdigit():
-                where_clauses.append(
-                    "(CAST(id AS TEXT) = ? OR text LIKE ? COLLATE NOCASE)"
-                )
-                params.extend([keyword, keyword_like])
-            else:
-                where_clauses.append(
-                    "("
-                    "text LIKE ? COLLATE NOCASE "
-                    "OR COALESCE(json_extract(metadata, '$.memory_type'), '') LIKE ? COLLATE NOCASE"
-                    ")"
-                )
-                params.extend([keyword_like, keyword_like])
-
-        where_clause = f"WHERE {' AND '.join(where_clauses)}" if where_clauses else ""
-        # 与 idx_doc_create_time 首列逐字匹配，created_desc/asc 可走索引排序
-        created_expr = (
-            "COALESCE(CAST(json_extract(metadata, '$.create_time') AS REAL), 0)"
-        )
-        updated_expr = (
-            "COALESCE("
-            "CAST(json_extract(metadata, '$.updated_at') AS REAL),"
-            "COALESCE(CAST(json_extract(metadata, '$.create_time') AS REAL), 0),"
-            "0)"
-        )
-        importance_raw_expr = (
-            "COALESCE(CAST(json_extract(metadata, '$.importance') AS REAL), 0.5)"
-        )
-        importance_expr = (
-            f"CASE WHEN {importance_raw_expr} <= 1.0 "
-            f"THEN {importance_raw_expr} * 10.0 ELSE {importance_raw_expr} END"
-        )
-        sort_options = {
-            "created_desc": f"{created_expr} DESC, id DESC",
-            "created_asc": f"{created_expr} ASC, id ASC",
-            "updated_desc": f"{updated_expr} DESC, id DESC",
-            "updated_asc": f"{updated_expr} ASC, id ASC",
-            "importance_desc": f"{importance_expr} DESC, id DESC",
-            "importance_asc": f"{importance_expr} ASC, id ASC",
-            "type_asc": f"{type_expr} ASC, id DESC",
-            "type_desc": f"{type_expr} DESC, id DESC",
-            "id_desc": "id DESC",
-            "id_asc": "id ASC",
-        }
-        sort_expr = sort_options.get(sort_key)
-        if sort_expr is None:
-            sort_key = "created_desc"
-            sort_expr = sort_options[sort_key]
-
-        count_cursor = await self.db_connection.execute(
-            f"SELECT COUNT(*) AS total FROM documents {where_clause}",
-            params,
-        )
-        count_row = await count_cursor.fetchone()
-        total = int(count_row["total"]) if count_row else 0
-
-        cursor = await self.db_connection.execute(
-            f"""
-            SELECT id, doc_id, text, metadata, created_at, updated_at
-            FROM documents
-            {where_clause}
-            ORDER BY {sort_expr}
-            LIMIT ? OFFSET ?
-            """,
-            (*params, page_size, offset),
-        )
-        rows = await cursor.fetchall()
-
-        items = [
-            {
-                "id": row["id"],
-                "doc_id": row["doc_id"],
-                "text": row["text"],
-                "metadata": row["metadata"],
-                "created_at": row["created_at"],
-                "updated_at": row["updated_at"],
-            }
-            for row in rows
-        ]
-        return {
-            "items": items,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-            "has_more": (offset + page_size) < total,
-            "sort": sort_key,
-        }
-
-    async def find_similar_pairs(
-        self, memory_ids: list[int], threshold: float
-    ) -> list[tuple[int, int, float]]:
-        """
-        批量查找语义相似的记忆对（供记忆整合的语义聚类使用）。
-
-        Args:
-            memory_ids: 候选记忆ID列表
-            threshold: 相似度阈值
-
-        Returns:
-            List[Tuple[int, int, float]]: (id_a, id_b, similarity) 相似对列表
-
-        Raises:
-            RuntimeError: 向量检索器未就绪时抛出
-        """
-        if self.vector_retriever is None:
-            raise RuntimeError("vector_retriever 未就绪")
-        return await self.vector_retriever.find_similar_pairs(memory_ids, threshold)
-
-    async def find_similar_memory(
-        self,
-        content: str,
-        *,
-        session_id: str | None = None,
-        persona_id: str | None = None,
-        threshold: float = 0.92,
-        limit: int = 3,
-    ) -> dict[str, Any] | None:
-        """Return the most similar active memory in the same scope, if any.
-
-        Args:
-            content: Newly generated summary text.
-            session_id: Memory scope to compare within.
-            persona_id: Persona filter used by the vector retriever.
-            threshold: Minimum cosine similarity to treat as a duplicate.
-            limit: Number of candidates fetched from the vector index.
-
-        Returns:
-            The best matching ``{"id", "similarity"}`` above the threshold, else None.
-        """
-        if not content or not content.strip() or self.vector_retriever is None:
-            return None
-        try:
-            results = await self.vector_retriever.search(
-                content,
-                max(1, min(int(limit), 20)),
-                session_id=session_id,
-                persona_id=persona_id,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning("[MemoryEngine] 近重复检测失败，按新记忆写入", exc_info=True)
-            return None
-
-        best: dict[str, Any] | None = None
-        for result in results or []:
-            score = float(getattr(result, "score", 0.0) or 0.0)
-            if score < threshold:
-                continue
-            doc_id = int(getattr(result, "doc_id", 0) or 0)
-            if not doc_id:
-                continue
-            if best is None or score > best["similarity"]:
-                best = {"id": doc_id, "similarity": score}
-        return best
-
-    async def merge_duplicate_memory(
-        self,
-        memory_id: int,
-        *,
-        importance: float,
-        metadata: dict[str, Any] | None = None,
-        atoms: list | None = None,
-        source_messages: list[dict[str, Any]] | None = None,
-    ) -> bool:
-        """Merge a new summary into an existing near-duplicate memory.
-
-        The existing summary text is kept (avoiding another embedding pass);
-        importance, topics, key facts, source windows, sources and new atoms are
-        folded in so the new facts remain retrievable.
-
-        Args:
-            memory_id: Existing memory document id.
-            importance: Importance of the incoming summary.
-            metadata: Incoming summary metadata.
-            atoms: Newly classified memory atoms.
-            source_messages: Optional retained source messages.
-
-        Returns:
-            True when the merge was persisted.
-        """
-        if self.db_connection is None:
-            return False
-        memory = await self.get_memory(memory_id)
-        if not memory:
-            return False
-        metadata = metadata or {}
-        current_metadata = safe_json_dict(memory.get("metadata"))
-        # 合并不能改变父记录归属；来源场景冲突时只收紧受众，不继承新来源放宽旧记录。
-        for key in ("session_id", "persona_id", "adapter_id"):
-            if metadata.get(key) is not None and metadata[key] != current_metadata.get(key):
-                return False
-        data_dir = os.path.dirname(str(self.db_path or "."))
-        try:
-            combined_metadata = restore_private_fields(current_metadata, data_dir)
-        except (ValueError, TypeError):
-            logger.warning("[MemoryEngine] 敏感字段无法解密，拒绝合并以保留原值")
-            return False
-
-        for key in ("topics", "key_facts", "participants", "participant_identities"):
-            incoming = metadata.get(key)
-            if not incoming:
-                continue
-            merged = self._merge_unique_values(combined_metadata.get(key), incoming)
-            if merged:
-                combined_metadata[key] = merged
-        for key in ("persona_summary", "canonical_summary", "content_text"):
-            if key in metadata:
-                combined_metadata[key] = metadata[key]
-        current_audience = infer_audience(current_metadata)
-        incoming_audience = infer_audience({**current_metadata, **metadata})
-        combined_metadata["audience"] = (
-            current_audience if current_audience == incoming_audience else "self_private"
-        )
-        combined_metadata["sensitivity"] = max(
-            sensitivity_level(current_metadata), sensitivity_level(metadata),
-        )
-        # 新事实的显式私聊限制也必须保留；未知旧限制保持原样，不能借合并放宽。
-        current_visibility = str(current_metadata.get("visible_to") or "")
-        if metadata.get("visible_to") == "self_private" and (
-            current_visibility in {"", "internal", "public", "origin_group", "self_private"}
-            or current_visibility.startswith("origin_group:")
-        ):
-            combined_metadata["visible_to"] = "self_private"
-        # 与 add_memory 共用处理器；父级先提级，随后才允许新 atom 落库。
-        privacy = apply_privacy(
-            None, combined_metadata, data_dir,
-            audience=combined_metadata["audience"], atoms=atoms,
-        )
-        atoms = privacy.atoms
-        patch = {
-            key: value for key, value in privacy.metadata.items()
-            if value != current_metadata.get(key)
-        }
-
-        now = time.time()
-        source_window = metadata.get("source_window")
-        if isinstance(source_window, dict):
-            windows = list(current_metadata.get("source_windows") or [])
-            windows.append(source_window)
-            patch["source_windows"] = windows[-20:]
-
-        patch["last_access_time"] = now
-        patch["dedup_merge_count"] = (
-            int(current_metadata.get("dedup_merge_count") or 0) + 1
-        )
-        patch["dedup_last_merged_at"] = now
-
-        current_importance = clamp_float(
-            current_metadata.get("importance"), default=0.5
-        )
-        merged_importance = max(
-            current_importance, clamp_float(importance, default=0.5)
-        )
-        try:
-            success = await self.update_memory(
-                memory_id,
-                {"importance": merged_importance, "metadata": patch},
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            logger.warning(
-                f"[MemoryEngine] 合并近重复记忆失败 (memory_id={memory_id})",
-                exc_info=True,
-            )
-            return False
-        if not success:
-            return False
-
-        if atoms and self.atom_store is not None and self.atom_enabled:
-            await self._insert_private_atoms(memory_id, atoms, privacy.metadata)
-            atom_types = sorted(set(current_metadata.get("atom_types") or []) | {
-                getattr(getattr(atom, "atom_type", None), "value", "unknown")
-                for atom in atoms
-            })
-            await self.index_writer.update_metadata(memory_id, {"atom_types": atom_types})
-            # 追加完成后以当前全部原子建立图，不能只更新父摘要而漏掉 atom-only 新事实。
-            stored_atoms = await self.atom_store.get_by_parent(memory_id)
-            await self._index_memory_graph(
-                memory_id, memory["text"], privacy.metadata, stored_atoms,
-            )
-            self._invalidate_search_cache()
-
-        dedup_cfg = self.config.get("memory_dedup") or {}
-        if source_messages and bool(dedup_cfg.get("merge_sources", True)):
-            max_sources = int(dedup_cfg.get("max_source_messages", 50) or 50)
-            existing_sources = await self.get_memory_source(memory_id)
-            combined: list[dict[str, Any]] = []
-            seen: set[str] = set()
-            for item in [*existing_sources, *source_messages]:
-                key = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
-                if key in seen:
-                    continue
-                seen.add(key)
-                combined.append(item)
-            try:
-                await self.save_memory_source(memory_id, combined[-max_sources:])
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning(
-                    f"[MemoryEngine] 合并来源消息失败 (memory_id={memory_id})",
-                    exc_info=True,
-                )
-
-        logger.info(
-            f"[MemoryEngine] 已合并近重复记忆到 #{memory_id}"
-            f"（相似度合并次数={patch['dedup_merge_count']}）"
-        )
-        return True
-
-    @staticmethod
-    def _merge_unique_values(existing: Any, incoming: Any) -> list[Any]:
-        """Union two metadata lists without reordering existing entries."""
-        merged: list[Any] = []
-        seen: set[str] = set()
-        for item in [*(existing or []), *(incoming or [])]:
-            key = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
-            if key in seen:
-                continue
-            seen.add(key)
-            merged.append(item)
-        return merged
-
-    async def _append_atoms_to_memory(
-        self,
-        memory_id: int,
-        atoms: list,
-        metadata: dict[str, Any],
-    ) -> None:
-        """兼容直接追加入口，也必须先走父记录提级与新载荷隐私处理。"""
-        memory = await self.get_memory(memory_id)
-        if memory:
-            current = safe_json_dict(memory.get("metadata"))
-            await self.merge_duplicate_memory(
-                memory_id, importance=current.get("importance", 0.5),
-                metadata=metadata, atoms=atoms,
-            )
-
-    async def _insert_private_atoms(
-        self, memory_id: int, atoms: list, metadata: dict[str, Any],
-    ) -> None:
-        """仅由已完成隐私处理的合并分支调用，跳过重复的泛化原子。"""
-        if self.db_connection is None or self.atom_store is None:
-            return
-        cursor = await self.db_connection.execute(
-            "SELECT content, metadata FROM memory_atoms WHERE parent_memory_id = ?",
-            (int(memory_id),),
-        )
-        data_dir = os.path.dirname(str(self.db_path or "."))
-
-        def original_content(content, atom_metadata):
-            cipher = safe_json_dict(atom_metadata).get("secret_text_enc")
-            # 不同原文可能具有同一泛称；只在可恢复的原文相同或普通正文相同时去重。
-            return decrypt_text(cipher, data_dir).strip() if cipher else str(content).strip()
-
-        existing_contents = set()
-        for row in await cursor.fetchall():
-            original = original_content(row[0], row[1])
-            if original:
-                existing_contents.add(original)
-        session_id = metadata.get("session_id")
-        persona_id = metadata.get("persona_id")
-        for atom in atoms:
-            content = str(getattr(atom, "content", "") or "").strip()
-            original = original_content(content, atom.metadata)
-            if not content or (original and original in existing_contents):
-                continue
-            atom.parent_memory_id = memory_id
-            atom.session_id = session_id
-            atom.persona_id = persona_id
-            atom.metadata["adapter_id"] = metadata.get("adapter_id")
-            try:
-                await self.atom_store.insert(atom)
-                if original:
-                    existing_contents.add(original)
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning(
-                    f"[MemoryEngine] 合并记忆原子失败 (memory_id={memory_id})",
-                    exc_info=True,
-                )
 
     async def update_memory(
         self,
@@ -1639,335 +550,336 @@ class MemoryEngineCrudMixin:
         self._invalidate_search_cache()
         return success
 
-    async def rebuild_graph_index(self) -> dict[str, int]:
-        """Stream active documents into a safe graph-memory rebuild."""
-        if self.graph_memory_manager is None:
-            return {"rebuilt": 0, "skipped": 0}
+    async def mark_memories_superseded(
+        self, memory_ids: list[int], by_memory_id: int
+    ) -> int:
+        """把被取代的旧记忆标记为 superseded（不删除、不归档）。
 
+        仅在 metadata 写入 ``superseded_by`` / ``superseded_at``：旧记忆保留在
+        存储与索引中，由召回侧的 ``_filter_by_retrieval_policy`` 过滤，便于审计
+        或将来恢复。标记失败只记录日志，不影响新记忆已完成的写入。
+
+        Args:
+            memory_ids: 被取代的记忆 id 列表。
+            by_memory_id: 取代它们的新记忆 id。
+
+        Returns:
+            int: 实际标记成功的记忆条数。
+        """
         if self.db_connection is None:
-            raise RuntimeError("memory database is not initialized")
-
-        async def active_memory_batches():
-            last_id = 0
-            batch_size = 200
-            while True:
-                cursor = await self.db_connection.execute(
-                    """
-                    SELECT id, text, metadata
-                    FROM documents
-                    WHERE id > ?
-                      AND COALESCE(
-                          json_extract(metadata, '$.status'), 'active'
-                      ) = 'active'
-                    ORDER BY id
-                    LIMIT ?
-                    """,
-                    (last_id, batch_size),
+            return 0
+        marked = 0
+        now = time.time()
+        for memory_id in memory_ids:
+            if memory_id == by_memory_id:
+                continue
+            try:
+                updated = await self.update_memory(
+                    int(memory_id),
+                    {
+                        "metadata": {
+                            "superseded_by": int(by_memory_id),
+                            "superseded_at": now,
+                        }
+                    },
                 )
-                rows = await cursor.fetchall()
-                if not rows:
-                    break
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    f"[MemoryEngine] 标记被取代记忆失败 (memory_id={memory_id})",
+                    exc_info=True,
+                )
+                continue
+            if updated:
+                marked += 1
+        if marked:
+            logger.info(
+                f"[MemoryEngine] 已标记 {marked} 条被取代记忆 (superseded_by={by_memory_id})"
+            )
+        return marked
 
-                batch: list[tuple[int, str, dict[str, Any]]] = []
-                for row in rows:
-                    metadata = row["metadata"] or {}
-                    if isinstance(metadata, str):
-                        try:
-                            metadata = json.loads(metadata)
-                        except (json.JSONDecodeError, TypeError):
-                            metadata = {}
-                    elif not isinstance(metadata, dict):
-                        metadata = {}
-                    batch.append((int(row["id"]), str(row["text"] or ""), metadata))
+    async def merge_duplicate_memory(
+        self,
+        memory_id: int,
+        *,
+        content: str | None = None,
+        importance: float,
+        metadata: dict[str, Any] | None = None,
+        atoms: list | None = None,
+        source_messages: list[dict[str, Any]] | None = None,
+    ) -> int | None:
+        """Merge a new summary into an existing near-duplicate memory.
 
-                last_id = int(rows[-1]["id"])
-                yield batch
+        The merged body keeps the more complete variant (or the de-duplicated
+        concatenation of both). When the body changes it is rebuilt through
+        :meth:`replace_memory`, so the embedding, BM25/FTS index, graph entries
+        and atoms all describe the merged text instead of the stale old one.
+        Metadata-only merges keep the current document id and sync the affected
+        indexes in place.
 
-        self._invalidate_search_cache()
-        return await self.graph_memory_manager.rebuild_memory_batches(
-            active_memory_batches()
+        Args:
+            memory_id: Existing memory document id.
+            content: Incoming summary text; ``None`` keeps the existing body.
+            importance: Importance of the incoming summary.
+            metadata: Incoming summary metadata.
+            atoms: Newly classified memory atoms.
+            source_messages: Optional retained source messages.
+
+        Returns:
+            The surviving memory id (``memory_id`` or its replacement), or
+            ``None`` when the merge could not be persisted.
+
+        Raises:
+            asyncio.CancelledError: Re-raised so rollback compensation still runs.
+        """
+        if self.db_connection is None:
+            return None
+        memory = await self.get_memory(memory_id)
+        if not memory:
+            return None
+        metadata = metadata or {}
+        current_metadata = safe_json_dict(memory.get("metadata"))
+        current_content = str(memory.get("text") or "")
+        merged_content = self._merge_memory_text(current_content, content or "")
+        patch: dict[str, Any] = {}
+
+        for key in ("topics", "key_facts", "participants", "participant_identities"):
+            incoming = metadata.get(key)
+            if not incoming:
+                continue
+            merged = self._merge_unique_values(current_metadata.get(key), incoming)
+            if merged:
+                patch[key] = merged
+
+        now = time.time()
+        source_window = metadata.get("source_window")
+        if isinstance(source_window, dict):
+            windows = list(current_metadata.get("source_windows") or [])
+            windows.append(source_window)
+            patch["source_windows"] = windows[-20:]
+
+        patch["last_access_time"] = now
+        patch["dedup_merge_count"] = (
+            int(current_metadata.get("dedup_merge_count") or 0) + 1
+        )
+        patch["dedup_last_merged_at"] = now
+
+        current_importance = clamp_float(
+            current_metadata.get("importance"), default=0.5
+        )
+        merged_importance = max(
+            current_importance, clamp_float(importance, default=0.5)
         )
 
-    async def apply_daily_decay(self, decay_rate: float, days: int = 1) -> int:
-        """
-        批量应用重要性衰减
-
-        Args:
-            decay_rate: 每日衰减率 (0-1)
-            days: 衰减天数（用于补偿错过的天数）
-
-        Returns:
-            int: 受影响的记忆数量；执行失败返回 -1（调用方不应据此落盘“已衰减”状态）
-        """
-        if decay_rate <= 0 or days <= 0:
-            return 0
-
-        if self.db_connection is None:
-            logger.error("[衰减] 数据库连接未初始化")
-            return -1
-
+        content_changed = merged_content.strip() != current_content.strip()
+        if content_changed:
+            patch["canonical_summary"] = merged_content
         try:
-            if decay_rate >= 1:
-                decay_rate = 1.0
-            access_window_days = float(
-                self.config.get("access_decay_window_days", 30.0)
-            )
-            max_access_count = float(self.config.get("access_decay_max_count", 10.0))
-            access_decay_multiplier = float(
-                self.config.get("access_count_decay_multiplier", 0.5)
-            )
-            protected_threshold = clamp_float(
-                self.config.get("protected_importance_threshold"), default=1.0
-            )
-            access_window_start = time.time() - max(1.0, access_window_days) * 86400.0
-            access_decay_multiplier = max(0.0, min(1.0, access_decay_multiplier))
-            cursor = await self.db_connection.execute(
-                "SELECT id, metadata FROM documents WHERE json_extract(metadata, '$.importance') IS NOT NULL OR metadata LIKE '%\"importance\"%'"
-            )
-            rows = await cursor.fetchall()
-
-            def _compute_updates() -> list[tuple[float, int]]:
-                updates: list[tuple[float, int]] = []
-                for row in rows:
-                    metadata = safe_json_dict(row["metadata"])
-                    importance = clamp_float(metadata.get("importance"), default=0.5)
-                    if importance >= protected_threshold:
-                        continue
-                    access_count = safe_float(metadata.get("access_count"), 0.0)
-                    last_access_time = safe_float(metadata.get("last_access_time"), 0.0)
-
-                    recent_access_factor = (
-                        1.0 if last_access_time >= access_window_start else 0.5
-                    )
-                    access_factor = min(1.0, access_count / max(1.0, max_access_count))
-                    effective_decay_rate = decay_rate * (
-                        1 - 0.5 * access_factor * recent_access_factor
-                    )
-                    decay_factor = (1 - effective_decay_rate) ** days
-                    updates.append((decay_factor, int(row["id"])))
-                return updates
-
-            # 卸载逐行 JSON 解析与数值计算，避免阻塞事件循环。
-            updates = await asyncio.to_thread(_compute_updates)
-
-            if not updates:
-                return 0
-
-            # 只改 importance / access_count 两个键，且新值在 SQL 里基于当前值计算：
-            # 并发召回写入的 last_access_time（以及期间新增的 access_count）不会被
-            # 旧快照整列回写覆盖。
-            async with self._write_transaction() as connection:
-                await connection.executemany(
-                    """
-                    UPDATE documents
-                    SET metadata = json_set(
-                        json_set(
-                            metadata,
-                            '$.importance',
-                            MAX(
-                                0.01,
-                                ROUND(
-                                    CAST(json_extract(metadata, '$.importance') AS REAL) * ?,
-                                    4
-                                )
-                            )
-                        ),
-                        '$.access_count',
-                        CAST(
-                            COALESCE(
-                                CAST(json_extract(metadata, '$.access_count') AS REAL),
-                                0
-                            ) * ?
-                            AS INTEGER
-                        )
-                    )
-                    WHERE id = ?
-                    """,
-                    [
-                        (factor, access_decay_multiplier, doc_id)
-                        for factor, doc_id in updates
-                    ],
+            if content_changed:
+                # 内容变化必须重建向量/FTS/图/原子；replace_memory 先写新记忆再删旧，
+                # 任何一步失败都会回滚，不会留下半同步状态。
+                target_id = await self.replace_memory(
+                    memory_id,
+                    content=merged_content,
+                    metadata=patch,
+                    importance=merged_importance,
                 )
-            affected = len(updates)
-
-            logger.info(
-                f"[衰减] 批量衰减完成: 衰减率={decay_rate}, 天数={days}, "
-                f"访问窗口={access_window_days:.1f}天, 影响记录={affected}"
-            )
-
-            self._invalidate_search_cache()
-            return affected
-
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error(f"[衰减] 批量衰减失败: {e}", exc_info=True)
-            return -1
-
-    async def _update_access_time_internal(self, memory_id: int) -> bool:
-        """立即写入单条记忆的访问时间与次数（供显式更新入口使用）。"""
-        return await self._write_access_updates([int(memory_id)], [])
-
-    async def _update_access_times_internal(
-        self, doc_ids: list[int], atom_ids=None
-    ) -> bool:
-        """合并同一时间窗口内的召回访问统计写。
-
-        访问时间/次数只用于衰减排序，短时间内合并写不会改变语义；真正落库由
-        `_flush_access_updates` 用单条原子 SQL 完成，避免每次召回都改写 k 行 metadata。
-
-        Args:
-            doc_ids: Document ids to bump.
-            atom_ids: Optional atom ids to bump.
-
-        Returns:
-            bool: True if the ids were queued.
-        """
-        if self.db_connection is None:
-            return False
-        self._access_update_pending.update(int(doc_id) for doc_id in doc_ids)
-        if atom_ids:
-            self._access_atom_update_pending.update(
-                int(atom_id) for atom_id in atom_ids
-            )
-        if not self._access_update_pending:
-            return False
-        if self._access_flush_task is None or self._access_flush_task.done():
-            self._access_flush_task = self._create_tracked_task(
-                self._deferred_flush_access_updates()
-            )
-        return True
-
-    async def _deferred_flush_access_updates(self) -> None:
-        await asyncio.sleep(self._ACCESS_UPDATE_DEBOUNCE_SECONDS)
-        await self._flush_access_updates()
-
-    async def _flush_access_updates(self) -> None:
-        """把挂起的访问统计写入数据库（失败时保留挂起项，下次重试）。"""
-        doc_ids = sorted(self._access_update_pending)
-        atom_ids = sorted(self._access_atom_update_pending)
-        if not doc_ids and not atom_ids:
-            return
-        written = await self._write_access_updates(doc_ids, atom_ids)
-        if written:
-            self._access_update_pending.difference_update(doc_ids)
-            self._access_atom_update_pending.difference_update(atom_ids)
-
-    async def _write_access_updates(
-        self, doc_ids: list[int], atom_ids: list[int]
-    ) -> bool:
-        """单条原子 SQL 批量递增访问时间与次数。"""
-        unique_ids = list(dict.fromkeys(int(doc_id) for doc_id in doc_ids))
-        if not unique_ids or self.db_connection is None:
-            return False
-
-        current_time = time.time()
-        try:
-            # 单条原子 SQL，避免并发召回任务对同一记忆产生丢失更新
-            placeholders = ",".join("?" * len(unique_ids))
-            async with self._write_transaction() as connection:
-                cursor = await connection.execute(
-                    f"""
-                    UPDATE documents
-                    SET metadata = CASE
-                        WHEN json_valid(metadata) THEN json_set(
-                            json_set(metadata, '$.last_access_time', ?),
-                            '$.access_count',
-                            MIN(
-                                COALESCE(
-                                    CAST(json_extract(metadata, '$.access_count') AS INTEGER),
-                                    0
-                                ) + 1,
-                                1000000
-                            )
-                        )
-                        ELSE json_set('{{}}', '$.last_access_time', ?, '$.access_count', 1)
-                    END
-                    WHERE id IN ({placeholders})
-                    """,
-                    (current_time, current_time, *unique_ids),
-                )
-                if atom_ids and self.atom_store is not None:
-                    unique_atoms = list(
-                        dict.fromkeys(int(atom_id) for atom_id in atom_ids)
-                    )
-                    await connection.execute(
-                        f"UPDATE memory_atoms SET last_accessed_at = ? "
-                        f"WHERE id IN ({','.join('?' for _ in unique_atoms)}) "
-                        "AND status = 'active' AND expires_at > ?",
-                        (current_time, *unique_atoms, current_time),
-                    )
-            return cursor.rowcount > 0
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # Access statistics are best effort; retain SQLite details for diagnosis.
-            logger.warning(
-                f"Failed to update memory access statistics "
-                f"(db_path={self.db_path}, "
-                f"sqlite_errorcode={getattr(e, 'sqlite_errorcode', None)}, "
-                f"sqlite_errorname={getattr(e, 'sqlite_errorname', None)}, "
-                f"doc_ids={unique_ids}): {e}",
-                exc_info=True,
-            )
-            return False
-
-    async def get_session_memories(
-        self,
-        session_id: str,
-        limit: int = 50,
-    ) -> list[dict[str, Any]]:
-        """
-        获取会话的所有记忆（使用分批处理和数据库排序优化）
-
-        Args:
-            session_id: 会话ID(应传入完整的unified_msg_origin格式)
-            limit: 限制数量
-
-        Returns:
-            List[Dict]: 记忆列表
-        """
-        # 【关键修改】不再提取UUID，直接使用完整的session_id进行匹配
-        # 因为现在数据库中存储的就是完整的unified_msg_origin格式
-
-        # 使用数据库层面的过滤、排序和分页，避免加载所有数据
-        ownership, ownership_params = adapter_sql("metadata")
-        try:
-            if self.db_connection is None:
-                return []
-
-            cursor = await self.db_connection.execute(
-                f"""
-                SELECT id, text, metadata
-                FROM documents
-                WHERE json_extract(metadata, '$.session_id') = ? AND {ownership}
-                ORDER BY CAST(json_extract(metadata, '$.create_time') AS REAL) DESC
-                LIMIT ?
-                """,
-                (session_id, *ownership_params, limit),
-            )
-            rows = await cursor.fetchall()
-
-            parsed = await asyncio.to_thread(
-                lambda: [safe_json_dict(r["metadata"]) for r in rows]
-            )
-
-            memories = []
-            for row, metadata in zip(rows, parsed):
-                memories.append(
-                    {
-                        "id": int(row["id"]),
-                        "text": row["text"],
-                        "metadata": metadata,
-                    }
-                )
-
-            return memories
+            else:
+                if not await self.update_memory(
+                    memory_id,
+                    {"importance": merged_importance, "metadata": patch},
+                ):
+                    return None
+                target_id = memory_id
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.warning(
-                f"[MemoryEngine] 获取会话记忆失败 (session_id={session_id})",
+            logger.error(
+                f"[MemoryEngine] 合并近重复记忆后重建索引失败 (memory_id={memory_id})",
                 exc_info=True,
             )
-            return []
+            await self._mark_index_rebuild_needed(
+                "dedup_merge_rebuild_failed", memory_id
+            )
+            return None
+
+        if atoms and self.atom_store is not None and self.atom_enabled:
+            await self._append_atoms_to_memory(target_id, atoms, metadata)
+
+        dedup_cfg = self.config.get("memory_dedup") or {}
+        if source_messages and bool(dedup_cfg.get("merge_sources", True)):
+            max_sources = int(dedup_cfg.get("max_source_messages", 50) or 50)
+            existing_sources = await self.get_memory_source(target_id)
+            combined: list[dict[str, Any]] = []
+            seen: set[str] = set()
+            for item in [*existing_sources, *source_messages]:
+                key = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+                if key in seen:
+                    continue
+                seen.add(key)
+                combined.append(item)
+            try:
+                await self.save_memory_source(target_id, combined[-max_sources:])
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    f"[MemoryEngine] 合并来源消息失败 (memory_id={target_id})",
+                    exc_info=True,
+                )
+
+        logger.info(
+            f"[MemoryEngine] 已合并近重复记忆到 #{target_id}"
+            f"（相似度合并次数={patch['dedup_merge_count']}，"
+            f"正文{'已重建' if content_changed else '未变'}）"
+        )
+        return target_id
+
+    @staticmethod
+    def _merge_memory_text(existing: str, incoming: str) -> str:
+        """Return the merged summary body for a dedup merge.
+
+        Keeps the more complete variant when one body already contains the
+        other, and otherwise concatenates the non-overlapping sentences so facts
+        introduced by the newer summary stay retrievable. When the union exceeds
+        ``_MERGED_CONTENT_MAX_CHARS`` the longer single body wins, which bounds
+        the cost of re-embedding repeated merges.
+
+        Args:
+            existing: Body stored on the existing memory.
+            incoming: Body of the incoming summary.
+
+        Returns:
+            Body to persist on the surviving memory.
+        """
+        left = str(existing or "").strip()
+        right = str(incoming or "").strip()
+        if not left:
+            return right
+        if not right:
+            return left
+        if left == right or right in left:
+            return left
+        if left in right:
+            return right
+
+        seen: set[str] = set()
+        merged = ""
+        for text in (left, right):
+            for segment in _SENTENCE_BOUNDARY.split(text):
+                piece = segment.strip()
+                if not piece or piece in seen:
+                    continue
+                seen.add(piece)
+                if not merged:
+                    merged = piece
+                elif merged[-1].isascii() and merged[-1] not in "。！？；\n":
+                    merged = f"{merged} {piece}"
+                else:
+                    merged += piece
+        if len(merged) > _MERGED_CONTENT_MAX_CHARS:
+            return left if len(left) >= len(right) else right
+        return merged or (left if len(left) >= len(right) else right)
+
+    async def _mark_index_rebuild_needed(self, reason: str, memory_id: int) -> None:
+        """Flag startup index maintenance after an unsafe merge rebuild.
+
+        Args:
+            reason: Short machine-readable reason recorded in the log.
+            memory_id: Memory whose derived indexes may be stale.
+        """
+        logger.error(
+            f"[MemoryEngine] {reason}: 检索索引可能未同步，"
+            f"已标记 needs_index_rebuild 以便启动时重建 (memory_id={memory_id})"
+        )
+        writer = getattr(self, "_write_transaction", None)
+        if self.db_connection is None or not callable(writer):
+            return
+        try:
+            async with writer() as connection:
+                await connection.execute(
+                    "INSERT OR REPLACE INTO migration_status (key, value, updated_at) "
+                    "VALUES (?, ?, datetime('now'))",
+                    ("needs_index_rebuild", "true"),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.error(
+                "[MemoryEngine] 写入 needs_index_rebuild 标记失败", exc_info=True
+            )
+
+    @staticmethod
+    def _merge_unique_values(existing: Any, incoming: Any) -> list[Any]:
+        """Union two metadata lists without reordering existing entries."""
+        merged: list[Any] = []
+        seen: set[str] = set()
+        for item in [*(existing or []), *(incoming or [])]:
+            key = json.dumps(item, ensure_ascii=False, sort_keys=True, default=str)
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(item)
+        return merged
+
+    async def _append_atoms_to_memory(
+        self,
+        memory_id: int,
+        atoms: list,
+        metadata: dict[str, Any],
+    ) -> None:
+        """Attach newly classified atoms to an existing memory, skipping duplicates."""
+        if self.db_connection is None or self.atom_store is None:
+            return
+        cursor = await self.db_connection.execute(
+            "SELECT content FROM memory_atoms WHERE parent_memory_id = ?",
+            (int(memory_id),),
+        )
+        existing_contents = {
+            str(row[0]).strip() for row in await cursor.fetchall() if row[0]
+        }
+        session_id = metadata.get("session_id")
+        persona_id = metadata.get("persona_id")
+        for atom in atoms:
+            content = str(getattr(atom, "content", "") or "").strip()
+            if not content or content in existing_contents:
+                continue
+            atom.metadata["adapter_id"] = metadata.get("adapter_id")
+            atom.parent_memory_id = memory_id
+            atom.session_id = atom.session_id or session_id
+            atom.persona_id = atom.persona_id or persona_id
+            try:
+                await self.atom_store.insert(atom)
+                existing_contents.add(content)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning(
+                    f"[MemoryEngine] 合并记忆原子失败 (memory_id={memory_id}): {content[:60]}",
+                    exc_info=True,
+                )
+
+    async def _delete_graph_and_atoms_for_batch(self, memory_ids: list[int]) -> None:
+        if not memory_ids:
+            return
+        if self.graph_memory_manager is not None:
+            deleted = await self.graph_memory_manager.batch_delete_memories(memory_ids)
+            if deleted is False:
+                raise RuntimeError("Graph deletion deferred until rebuild completes")
+        if self.atom_store is not None:
+            await self.atom_store.batch_delete_by_parent(memory_ids)
+
+    async def _drop_legacy_documents_fts_triggers(
+        self, connection: aiosqlite.Connection
+    ):
+        cursor = await connection.execute("""
+            SELECT name FROM sqlite_master
+            WHERE type='trigger' AND tbl_name='documents'
+              AND sql LIKE '%documents_fts%'
+        """)
+        rows = await cursor.fetchall()
+        for row in rows:
+            trigger_name = row[0]
+            await connection.execute(f'DROP TRIGGER IF EXISTS "{trigger_name}"')
+            logger.warning(f"已清理旧 LivingMemory FTS 触发器: {trigger_name}")

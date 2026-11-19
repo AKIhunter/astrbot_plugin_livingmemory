@@ -2,32 +2,20 @@
 Event handler tests: fake tool-call injection modes and top_k=0 regressions.
 """
 
-import asyncio
-import json
-import logging
-import time
-from datetime import datetime
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from astrbot_plugin_livingmemory.core.base.config_manager import ConfigManager
 from astrbot_plugin_livingmemory.core.event_handler import EventHandler
 
-from astrbot.api.platform import MessageType
-
-
 
 from tests.event_handler_support import (
     _make_event,
-    _make_real_handler,
     _make_req,
-    _make_resp,
-    _seed_turns,
-    conversation_manager,
-    handler,
-    memory_engine,
-    memory_processor,
+    conversation_manager as conversation_manager,
+    handler as handler,
+    memory_engine as memory_engine,
+    memory_processor as memory_processor,
 )
 
 # ==================== fake_tool_call 兼容清理测试 ====================
@@ -69,7 +57,7 @@ async def test_handle_memory_recall_injection_fake_tool_call(handler, memory_eng
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -118,7 +106,9 @@ async def test_remove_fake_tool_call_from_context(handler):
         {"role": "user", "content": "最近怎么样"},
     ]
 
-    removed = handler._memory_recall._remove_fake_tool_call_from_context(req, "test-session")
+    removed = handler._memory_recall._remove_fake_tool_call_from_context(
+        req, "test-session"
+    )
 
     # 应删除 2 条伪造消息
     assert removed == 2
@@ -157,7 +147,9 @@ async def test_remove_fake_tool_call_preserves_real_tool_calls(handler):
         },
     ]
 
-    removed = handler._memory_recall._remove_fake_tool_call_from_context(req, "test-session")
+    removed = handler._memory_recall._remove_fake_tool_call_from_context(
+        req, "test-session"
+    )
 
     # 不应删除任何消息
     assert removed == 0
@@ -218,7 +210,7 @@ async def test_handle_memory_recall_fake_tool_call_fallback_on_gemini(
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -271,7 +263,7 @@ async def test_handle_memory_recall_deprecated_modes_do_not_fetch_provider(
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -279,64 +271,6 @@ async def test_handle_memory_recall_deprecated_modes_do_not_fetch_provider(
 
     context.get_using_provider.assert_not_called()
     assert len(req.extra_user_content_parts) == 1
-
-
-@pytest.mark.asyncio
-async def test_handle_memory_recall_fake_tool_call_fallback_logs_once(
-    memory_engine,
-):
-    """废弃注入方式的回退应只记录一条 warning，避免重复日志。"""
-    gemini_provider = Mock()
-    gemini_provider.provider_config = {"type": "googlegenai_chat_completion"}
-    gemini_provider.get_model = Mock(return_value="gemini-2.5-pro")
-
-    context = Mock()
-    context.get_using_provider = Mock(return_value=gemini_provider)
-
-    h = EventHandler(
-        context=context,
-        config_manager=ConfigManager(
-            {
-                "recall_engine": {
-                    "top_k": 3,
-                    "injection_method": "fake_tool_call",
-                },
-                "reflection_engine": {"summary_trigger_rounds": 1},
-                "session_manager": {"max_messages_per_session": 100},
-            }
-        ),
-        memory_engine=memory_engine,
-        memory_processor=Mock(),
-        conversation_manager=_make_recall_conversation_manager(),
-    )
-
-    recalled = Mock(
-        content="用户喜欢吃火锅",
-        final_score=0.88,
-        metadata={"importance": 0.9, "create_time": 1700000000},
-    )
-    recalled.doc_id = 99
-    memory_engine.search_memories = AsyncMock(return_value=[recalled])
-
-    event = _make_event(group=False)
-    req = _make_req("今天吃什么")
-
-    with (
-        patch(
-            "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
-            new_callable=AsyncMock,
-        ) as get_persona,
-        patch(
-            "astrbot_plugin_livingmemory.core.event_handler.logger.warning"
-        ) as mock_warning,
-    ):
-        get_persona.return_value = "p1"
-        await h.handle_memory_recall(event, req)
-
-    mock_warning.assert_called_once()
-    warning_text = mock_warning.call_args[0][0]
-    assert "fake_tool_call" in warning_text
-    assert "extra_user_content" in warning_text
 
 
 @pytest.mark.asyncio
@@ -381,7 +315,7 @@ async def test_handle_memory_recall_injection_fake_tool_call_deepseek_v4(
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -445,7 +379,7 @@ async def test_handle_memory_recall_injection_fake_tool_call_deepseek_v4_on_gemi
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -504,7 +438,7 @@ async def test_handle_memory_recall_deepseek_v4_alias_falls_back_when_provider_l
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -554,7 +488,7 @@ async def test_handle_memory_recall_non_fake_modes_do_not_fetch_provider(
     req = _make_req("今天吃什么")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "p1"
@@ -599,7 +533,7 @@ async def test_top_k_0_skips_search_memories(
     req = _make_req("hello world")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -627,7 +561,7 @@ async def test_top_k_0_still_cleans_injected_memories(
     req.system_prompt = f"你是助手。\n{MEMORY_INJECTION_HEADER}\n旧记忆内容\n{MEMORY_INJECTION_FOOTER}\n请回答。"
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -666,6 +600,36 @@ async def test_top_k_0_cleans_livingmemory_temp_extra_parts(
     assert len(req.extra_user_content_parts) == 1
     assert req.extra_user_content_parts[0].text == "<image_caption>cat</image_caption>"
     memory_engine.search_memories.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_compact_injection_markers_are_cleanup_recognized(handler):
+    """压缩后的注入文本仍带定界标记，可被 _remove_injected_memories_from_context 清理。"""
+    from astrbot.core.agent.message import TextPart
+    from astrbot_plugin_livingmemory.core.base.constants import (
+        MEMORY_INJECTION_FOOTER,
+        MEMORY_INJECTION_HEADER,
+    )
+    from astrbot_plugin_livingmemory.core.utils import format_memories_for_injection
+
+    injected = format_memories_for_injection(
+        [{"content": "用户喜欢吃火锅", "metadata": {"importance": 0.9}}]
+    )
+    assert MEMORY_INJECTION_HEADER in injected
+    assert MEMORY_INJECTION_FOOTER in injected
+
+    req = _make_req("hello")
+    req.extra_user_content_parts = [TextPart(text=injected).mark_as_temp()]
+    req.system_prompt = f"你是助手。\n{injected}\n请回答。"
+
+    removed = handler._memory_recall._remove_injected_memories_from_context(
+        req, "session-1"
+    )
+
+    assert removed == 2
+    assert req.extra_user_content_parts == []
+    assert MEMORY_INJECTION_HEADER not in req.system_prompt
+    assert req.system_prompt == "你是助手。\n\n请回答。"
 
 
 @pytest.mark.asyncio
@@ -711,7 +675,7 @@ async def test_top_k_0_still_stores_private_message(
     req = _make_req("private message")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -735,7 +699,7 @@ async def test_top_k_0_does_not_store_group_message(
     req = _make_req("group message")
 
     with patch(
-        "astrbot_plugin_livingmemory.core.event_handler_modules.memory_recall.get_persona_id",
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
         new_callable=AsyncMock,
     ) as get_persona:
         get_persona.return_value = "persona_1"
@@ -743,5 +707,3 @@ async def test_top_k_0_does_not_store_group_message(
 
     conversation_manager.add_message_from_event.assert_not_awaited()
     memory_engine.search_memories.assert_not_awaited()
-
-

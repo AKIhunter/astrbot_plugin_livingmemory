@@ -146,13 +146,6 @@ class MemoryConsolidationManager:
                 str(session_id),
                 metadata.get("persona_id"),
                 metadata.get("adapter_id"),
-                metadata.get("owner_account", ""),
-                tuple(sorted(metadata.get("subject_accounts") or [])),
-                metadata.get("source_account", ""),
-                metadata.get("source_session_id", ""),
-                metadata.get("audience", ""),
-                metadata.get("visible_to", ""),
-                metadata.get("sensitivity", ""),
             )
             buckets.setdefault(key, []).append(mem)
         return list(buckets.values())
@@ -205,8 +198,6 @@ class MemoryConsolidationManager:
     async def _consolidate_group(
         self, group: list[dict[str, Any]], cfg: dict[str, Any]
     ) -> dict[str, Any]:
-        store = vars(self.memory_engine).get("identity_store")
-        expected_identity_revision = await store.get_revision() if store else None
         merged = await self.memory_processor.merge_memories(group)
 
         summary = merged["summary"]
@@ -230,18 +221,12 @@ class MemoryConsolidationManager:
             "consolidated_from": [mem["id"] for mem in group],
             "consolidated_at": time.time(),
         }
-        # 同持有者、账号与受众分组后仍保留来源，不能把合并 scope 当作个人证据。
-        for key in ("owner_account", "subject_accounts", "source_account", "source_session_id",
-                    "audience", "visible_to", "sensitivity", "identity_history_mixed",
-                    "identity_provenance_unknown"):
-            if key in group[0]["metadata"]:
-                metadata[key] = group[0]["metadata"][key]
-        if expected_identity_revision is not None:
-            metadata["identity_revision"] = expected_identity_revision
+        for channel_key in ("scope_kind", "channel_id", "channel_platform"):
+            channel_value = group[0]["metadata"].get(channel_key)
+            if channel_value is not None:
+                metadata[channel_key] = channel_value
 
         async with self.write_lock:
-            if store and expected_identity_revision != await store.get_revision():
-                raise RuntimeError("整合期间身份变化，保留原记忆")
             new_id = await self.memory_engine.add_memory(
                 content=rich_content,
                 session_id=session_id,
@@ -252,8 +237,6 @@ class MemoryConsolidationManager:
 
             old_ids = [mem["id"] for mem in group]
             try:
-                if store and expected_identity_revision != await store.get_revision():
-                    raise RuntimeError("整合提交后身份变化，保留原记忆")
                 if cfg.get("keep_original", "archive") == "archive":
                     removed = await self.memory_engine.archive_memories(old_ids)
                 else:

@@ -5,9 +5,7 @@ from pathlib import Path
 
 from astrbot_plugin_livingmemory.core.base.config_validator import AgentToolsConfig
 
-SCHEMA_PATH = (
-    Path(__file__).resolve().parents[1] / "_conf_schema.json"
-)
+SCHEMA_PATH = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 
 
 def test_schema_places_beta_immediately_after_recall_tool():
@@ -30,9 +28,9 @@ def test_beta_defaults_false_and_missing_field_off():
 
 def test_budget_defaults():
     config = AgentToolsConfig()
-    assert config.agentic_recall_max_calls == 4
+    assert config.agentic_recall_max_calls == 3
     assert config.agentic_recall_time_budget_seconds == 20
-    assert config.agentic_recall_max_result_chars == 12000
+    assert config.agentic_recall_max_result_chars == 6000
 
 
 def test_memorize_default_unchanged():

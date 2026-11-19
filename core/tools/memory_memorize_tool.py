@@ -1,8 +1,6 @@
 """供 Agent 主动调用的长期记忆写入工具。"""
 
-from ..memory_scope import adapter_access
 import asyncio
-import json
 from dataclasses import field
 from typing import Any
 
@@ -14,19 +12,9 @@ from astrbot.core.agent.run_context import ContextWrapper
 from astrbot.core.agent.tool import FunctionTool, ToolExecResult
 from astrbot.core.astr_agent_context import AstrAgentContext
 
-from ..identity import (
-    audience_for,
-    normalize_platform,
-    session_ref_for,
-    source_account_for,
-)
-from ..memory_scope import is_event_memory_allowed, resolve_memory_scope
+from ..memory_scope import adapter_access, is_event_memory_allowed, resolve_memory_scope
 from ..utils import get_persona_id
-
-
-def _json_result(data: dict[str, Any]) -> str:
-    """将工具结果稳定序列化为 JSON 文本。"""
-    return json.dumps(data, ensure_ascii=False, default=str)
+from .agentic_recall_common import json_result as _json_result
 
 
 def _normalize_list(value: Any, limit: int = 5) -> list[str]:
@@ -161,22 +149,6 @@ class MemoryMemorizeTool(FunctionTool[AstrAgentContext]):
                 }
                 metadata["memory_origin"] = "agent_memorize_tool"
                 metadata["source_session_id"] = session_id
-                # 阶段 1：只记来源账号与受众；群聊无法确认归属时不划给个人。
-                platform = normalize_platform(event.get_platform_name())
-                if is_group_chat:
-                    scene_id = str(event.get_group_id() or "")
-                    metadata["source_account"] = ""
-                    metadata["visible_to"] = "origin_group"
-                else:
-                    scene_id = str(event.get_sender_id() or "")
-                    metadata["source_account"] = source_account_for(platform, scene_id)
-                    metadata["visible_to"] = "self_private"
-                metadata["audience"] = audience_for(
-                    "group" if is_group_chat else "private", scene_id
-                )
-                metadata["origin_session_ref"] = session_ref_for(
-                    platform, "group" if is_group_chat else "private", scene_id
-                )
                 cleaned_reason = (reason or "").strip()
                 if cleaned_reason:
                     metadata["memorize_reason"] = cleaned_reason

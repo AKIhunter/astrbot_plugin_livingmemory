@@ -14,7 +14,7 @@ hero:
       text: Quick Start
       link: /en/guide/getting-started
     - theme: alt
-      text: Get 2.8.4
+      text: Get 2.12.0
       link: /en/releases
 features:
   - title: Automatic long-term memory
@@ -26,7 +26,7 @@ features:
   - title: Time-aware lifecycle
     details: Memory atoms have TTL, decay, access reinforcement, and cleanup behavior.
   - title: Four dashboard styles
-    details: Editorial, Studio, Paper and Terminal; light/dark modes, steady graph reading, and clear editing and import workflows.
+    details: macOS 26 Liquid Glass, Studio, Paper and Terminal; light/dark modes, custom accent, wallpaper and CSS, and clear editing and import workflows.
   - title: Data safety
     details: Version backups, pre-migration backups, index rollback, and transactional deletion reduce upgrade risk.
 ---
@@ -43,9 +43,13 @@ flowchart LR
     ENGINE --> API["Dashboard and agent tools"]
 ```
 
-## 2.8.4 is released
+## 2.12.1 maintenance build
 
-2.8.4 fixes authenticated 3D graph loading, adds native SQLite error codes and database paths, and explains the host upgrade for timestamp write failures. Plugin Views require AstrBot 4.24.2 or later; the timestamp fix requires host version 4.29.0 or later. See [Releases and Upgrades](/en/releases) for downloads and instructions.
+This maintenance fork retains native 2.12.0 storage and recall behavior and aligns versions and validation entry points. See [Source and upgrade boundaries](/maintenance-source).
+
+## 2.12.0 is released
+
+2.12.0 optimizes the storage and recall chain: graph-route recall drops from 73-78 ms to 4-14 ms, short CJK node matching from 13-19 ms to 1.1 ms, scoped vector recall p50 from about 22 ms to about 6 ms, and the graph write cost per memory from 41 ms to 26-30 ms. No command, configuration or database migration changes. See [Releases and Upgrades](/en/releases) for downloads and upgrade steps.
 
 ## Who is this for?
 

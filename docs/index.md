@@ -14,7 +14,7 @@ hero:
       text: 快速开始
       link: /guide/getting-started
     - theme: alt
-      text: 2.8.4 稳定版
+      text: 2.12.0 稳定版
       link: /releases
 features:
   - title: 自动长期记忆
@@ -26,7 +26,7 @@ features:
   - title: 时间感知生命周期
     details: 记忆原子拥有 TTL、衰减、访问强化和自动清理机制。
   - title: 四种风格的管理界面
-    details: Editorial、Studio、Paper、Terminal；支持明暗切换、稳定图谱阅读与清晰的编辑和导入流程。
+    details: macOS 26 Liquid Glass、Studio、Paper、Terminal；支持明暗切换、自定义强调色、壁纸与 CSS，以及清晰的编辑和导入流程。
   - title: 数据安全
     details: 支持版本备份、迁移前备份、索引回滚和事务删除。
 ---
@@ -43,9 +43,13 @@ flowchart LR
     ENGINE --> API["Dashboard 与 Agent 工具"]
 ```
 
-## 2.8.4 已发布
+## 2.12.1 维护版
 
-2.8.4 修复 3D 图谱资源加载，补充 SQLite 原生错误码与数据库路径，并明确时间戳写入错误的宿主升级方法。插件视图需要 AstrBot 4.24.2 或更高版本；时间戳错误需升级宿主至 4.29.0 或更高版本。[版本与升级](/releases)提供下载和操作步骤。
+本维护版沿用原生 2.12.0 的存储与召回实现，统一版本与验证入口。当前源码与升级边界见[维护来源](/maintenance-source)。
+
+## 2.12.0 已发布
+
+2.12.0 优化存储与召回链路：图路召回从 73-78 ms 降到 4-14 ms，节点短词匹配 13-19 ms → 1.1 ms，作用域向量召回 p50 约 22 ms → 6 ms，写一条记忆的图侧开销 41 ms → 26-30 ms。无命令、配置或数据库迁移变化。[版本与升级](/releases)提供下载和升级说明。
 
 ## 这份文档适合谁？
 

@@ -4,7 +4,7 @@ Tests for CommandHandler.
 
 import inspect
 import json
-from unittest.mock import ANY, AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import aiosqlite
 import pytest
@@ -20,9 +20,6 @@ def config_manager():
 @pytest.fixture
 def memory_engine():
     engine = Mock()
-    engine.identity_store = None
-    engine.validate_identity_results = AsyncMock(side_effect=lambda rows: rows)
-    engine.search_memories = AsyncMock(side_effect=AssertionError("unscoped search"))
     engine.db_path = "/tmp/livingmemory-test.db"
     engine.get_statistics = AsyncMock(
         return_value={
@@ -31,20 +28,44 @@ def memory_engine():
             "newest_memory": 1_700_000_000.0,
         }
     )
-    engine.search_memories_for_identity = AsyncMock(return_value=[])
+    engine.search_memories = AsyncMock(return_value=[])
     engine.delete_memory = AsyncMock(return_value=True)
     engine.rebuild_graph_index = AsyncMock(return_value={"rebuilt": 0, "skipped": 0})
-    yield engine
-    engine.search_memories.assert_not_awaited()
-
-
-@pytest.fixture(autouse=True)
-def search_persona(monkeypatch):
-    from astrbot_plugin_livingmemory.core import utils
-
-    lookup = AsyncMock(return_value="persona_a")
-    monkeypatch.setattr(utils, "get_persona_id", lookup)
-    return lookup
+    engine.get_diagnostics = AsyncMock(
+        return_value={
+            "db_path": "/tmp/livingmemory-test.db",
+            "db_version": 9,
+            "quick_check": "ok",
+            "migration": {
+                "pending": ["needs_index_rebuild"],
+                "pending_documents": 3,
+                "legacy_session_markers": 2,
+            },
+            "documents": {"total": 2, "active": 1, "archived": 1, "deleted": 0},
+            "graph": {"nodes": 4, "edges": 5},
+            "faiss": {"main": 2, "graph": 4},
+            "db_bytes": 2 * 1024 * 1024,
+            "wal_bytes": 1024,
+            "data_dir_bytes": 3 * 1024 * 1024,
+            "backups": {
+                "count": 2,
+                "bytes": 1024 * 1024,
+                "latest_at": 1_700_000_000.0,
+            },
+            "last_decay": {"date": "2026-11-09", "timestamp": 1_700_000_000.0},
+        }
+    )
+    engine.compact_storage = AsyncMock(
+        return_value={
+            "success": True,
+            "db_size_before": 4 * 1024 * 1024,
+            "db_size_after": 3 * 1024 * 1024,
+            "wal_size_before": 1024 * 1024,
+            "wal_size_after": 0,
+            "bytes_reclaimed": 2 * 1024 * 1024,
+        }
+    )
+    return engine
 
 
 @pytest.fixture
@@ -57,16 +78,6 @@ def conversation_manager():
 @pytest.fixture
 def index_validator():
     validator = Mock()
-    validator.check_consistency = AsyncMock(
-        return_value=Mock(
-            is_consistent=True,
-            needs_rebuild=False,
-            reason="ok",
-            documents_count=2,
-            bm25_count=2,
-            vector_count=2,
-        )
-    )
     validator.rebuild_indexes = AsyncMock(
         return_value={"success": True, "processed": 2, "errors": 0, "total": 2}
     )
@@ -95,21 +106,85 @@ async def test_handle_status_returns_report(handler, mock_event):
 
 
 @pytest.mark.asyncio
-async def test_handle_status_without_engine_returns_actionable_message(
-    config_manager, mock_event
-):
-    handler = CommandHandler(
-        context=Mock(),
-        config_manager=config_manager,
-        memory_engine=None,
-        conversation_manager=None,
-        index_validator=None,
+async def test_handle_diag_reports_database_health(handler, mock_event):
+    messages = [msg async for msg in handler.handle_diag(mock_event)]
+    assert len(messages) == 2
+    report = messages[-1]
+    for token in (
+        "db_version",
+        "quick_check",
+        "migration_status",
+        "documents",
+        "graph",
+        "faiss ntotal",
+        "backups",
+        "last_decay",
+    ):
+        assert token in report
+    assert "9" in report
+    assert "ok" in report
+    assert "2.00" in report  # db_bytes -> 2.00 MB
+    assert "2026-11-09" in report
+
+
+@pytest.mark.asyncio
+async def test_handle_diag_quick_check_error_is_rendered(handler, mock_event):
+    """quick_check 失败时输出 error 文本而不是抛异常。"""
+    diagnostics = dict(handler.memory_engine.get_diagnostics.return_value)
+    diagnostics["quick_check"] = "error: database disk image is malformed"
+    handler.memory_engine.get_diagnostics = AsyncMock(return_value=diagnostics)
+
+    messages = [msg async for msg in handler.handle_diag(mock_event)]
+
+    assert len(messages) == 2
+    assert "error: database disk image is malformed" in messages[-1]
+
+
+@pytest.mark.asyncio
+async def test_handle_diag_compact_reports_before_after_sizes(handler, mock_event):
+    messages = [msg async for msg in handler.handle_diag(mock_event, "compact")]
+
+    assert len(messages) == 2
+    assert "VACUUM" in messages[0]
+    assert "4.00 MB -> 3.00 MB" in messages[-1]
+    assert "释放 2.00 MB" in messages[-1]
+    handler.memory_engine.compact_storage.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_handle_diag_compact_error_uses_error_handler(handler, mock_event):
+    handler.memory_engine.compact_storage = AsyncMock(
+        side_effect=RuntimeError("database is locked")
+    )
+
+    messages = [msg async for msg in handler.handle_diag(mock_event, "compact")]
+
+    assert any("database is locked" in msg for msg in messages)
+
+
+@pytest.mark.asyncio
+async def test_handle_status_appends_llm_usage_line(handler, mock_event, monkeypatch):
+    """R3-d：状态报告追加一行进程内 LLM 用量。"""
+    monkeypatch.setattr(
+        "astrbot_plugin_livingmemory.core.command_handler.get_usage_snapshot",
+        lambda: {
+            "calls": 3,
+            "input_tokens": 1200,
+            "output_tokens": 300,
+            "total_tokens": 1500,
+            "estimated_calls": 0,
+            "providers": {"primary": 2, "backup": 1},
+            "fallback_calls": 1,
+        },
     )
 
     messages = [msg async for msg in handler.handle_status(mock_event)]
+
     assert len(messages) == 1
-    assert "/lmem status 执行失败" in messages[0]
-    assert "检查插件状态" in messages[0]
+    assert "LLM 调用：3 次" in messages[0]
+    assert "输入 1200 tokens" in messages[0]
+    assert "输出 300 tokens" in messages[0]
+    assert "回退 1 次" in messages[0]
 
 
 @pytest.mark.asyncio
@@ -129,26 +204,25 @@ async def test_handle_status_error_contains_suggestions(
 async def test_handle_search_validates_inputs_and_calls_engine(handler, mock_event):
     empty = [msg async for msg in handler.handle_search(mock_event, "", 3)]
     assert "不能为空" in empty[0]
-    handler.memory_engine.search_memories_for_identity.assert_not_awaited()
 
-    mock_event.unified_msg_origin = "test:FriendMessage:session-1"
-    _ = [msg async for msg in handler.handle_search(mock_event, "hello", 200)]
-    # k should be clamped to 100.
-    handler.memory_engine.search_memories_for_identity.assert_awaited_with(
-        query="hello", k=100, identity=ANY, persona_id="persona_a"
+    with patch(
+        "astrbot_plugin_livingmemory.core.utils.get_persona_id",
+        new=AsyncMock(return_value=None),
+    ):
+        _ = [msg async for msg in handler.handle_search(mock_event, "hello", 200)]
+    # k 被夹到 100；作用域/人格与召回共用同一解析入口。
+    handler.memory_engine.search_memories.assert_awaited_with(
+        query="hello",
+        k=100,
+        session_id=mock_event.unified_msg_origin,
+        persona_id=None,
     )
-    identity = handler.memory_engine.search_memories_for_identity.await_args.kwargs["identity"]
-    assert identity["scope"] == mock_event.unified_msg_origin
-    assert identity["legacy_scopes"] == [mock_event.unified_msg_origin]
-    assert identity["audience"] == "self_private"
-    assert identity["source_account"] == "test:user-1"
-    assert identity["persona_id"] == "persona_a"
 
 
 @pytest.mark.asyncio
 async def test_handle_search_renders_results(handler, mock_event, memory_engine):
     result = Mock(doc_id=7, final_score=0.88, content="hello memory")
-    memory_engine.search_memories_for_identity = AsyncMock(return_value=[result])
+    memory_engine.search_memories = AsyncMock(return_value=[result])
 
     messages = [msg async for msg in handler.handle_search(mock_event, "hello", 5)]
     assert len(messages) == 1
@@ -167,41 +241,18 @@ async def test_handle_forget_success_and_not_found(handler, mock_event, memory_e
 
 
 @pytest.mark.asyncio
-async def test_handle_rebuild_index_branches(handler, mock_event, index_validator):
-    # no rebuild needed
+async def test_handle_rebuild_index_reports_result(
+    handler, mock_event, index_validator
+):
     msgs = [msg async for msg in handler.handle_rebuild_index(mock_event)]
-    assert any("索引状态正常" in msg for msg in msgs)
-
-    # rebuild needed
-    index_validator.check_consistency = AsyncMock(
-        return_value=Mock(
-            is_consistent=False,
-            needs_rebuild=True,
-            reason="inconsistent",
-            documents_count=3,
-            bm25_count=2,
-            vector_count=1,
-        )
-    )
-    msgs2 = [msg async for msg in handler.handle_rebuild_index(mock_event)]
-    assert any("开始重建索引" in msg for msg in msgs2)
-    assert index_validator.rebuild_indexes.await_count >= 1
+    assert any("索引重建完成" in msg for msg in msgs)
+    assert index_validator.rebuild_indexes.await_count == 1
 
 
 @pytest.mark.asyncio
 async def test_handle_rebuild_index_failed_result_contains_retry_hint(
     handler, mock_event, index_validator
 ):
-    index_validator.check_consistency = AsyncMock(
-        return_value=Mock(
-            is_consistent=False,
-            needs_rebuild=True,
-            reason="inconsistent",
-            documents_count=3,
-            bm25_count=2,
-            vector_count=1,
-        )
-    )
     index_validator.rebuild_indexes = AsyncMock(
         return_value={"success": False, "message": "vector unavailable"}
     )
@@ -276,7 +327,7 @@ async def test_handle_search_renders_dual_route_breakdown(
             "graph_vector_score": 0.44,
         },
     )
-    memory_engine.search_memories_for_identity = AsyncMock(return_value=[result])
+    memory_engine.search_memories = AsyncMock(return_value=[result])
 
     messages = [msg async for msg in handler.handle_search(mock_event, "graph", 5)]
     assert len(messages) == 1
@@ -324,9 +375,7 @@ def _parse_like_astrbot(handler_fn, args_text: str) -> dict[str, str]:
 
 async def _run_migrate_scope(handler, event, args_text: str) -> list[str]:
     params = _parse_like_astrbot(handler.handle_migrate_scope, args_text)
-    return [
-        message async for message in handler.handle_migrate_scope(event, **params)
-    ]
+    return [message async for message in handler.handle_migrate_scope(event, **params)]
 
 
 async def _make_migration_handler(
@@ -335,9 +384,7 @@ async def _make_migration_handler(
     """建最小库（documents + 可选 memory_atoms）并组装带真实连接的 CommandHandler。"""
     db_path = tmp_path / "lm.db"
     conn = await aiosqlite.connect(db_path)
-    await conn.execute(
-        "CREATE TABLE documents (id INTEGER PRIMARY KEY, metadata TEXT)"
-    )
+    await conn.execute("CREATE TABLE documents (id INTEGER PRIMARY KEY, metadata TEXT)")
     for index, scope in enumerate(doc_scopes, start=1):
         await conn.execute(
             "INSERT INTO documents (id, metadata) VALUES (?, ?)",
@@ -440,9 +487,7 @@ async def test_handle_migrate_scope_applies_only_requested_source(tmp_path, mock
 async def test_handle_migrate_scope_all_source_tokens_mean_bulk(
     tmp_path, mock_event, source_token
 ):
-    handler, conn, _ = await _make_migration_handler(
-        tmp_path, [OLD_SCOPE, OTHER_SCOPE]
-    )
+    handler, conn, _ = await _make_migration_handler(tmp_path, [OLD_SCOPE, OTHER_SCOPE])
     try:
         messages = await _run_migrate_scope(
             handler, mock_event, f"global apply {source_token}"
@@ -508,17 +553,13 @@ async def test_handle_migrate_scope_user_target_honours_identity_aliases(
     try:
         messages = await _run_migrate_scope(handler, mock_event, "user apply")
         assert "迁移完成" in "\n".join(messages)
-        assert await _doc_scopes(conn) == {
-            "livingmemory:user:test:canonical-user": 1
-        }
+        assert await _doc_scopes(conn) == {"livingmemory:user:test:canonical-user": 1}
     finally:
         await conn.close()
 
 
 @pytest.mark.asyncio
-async def test_handle_migrate_scope_notes_missing_optional_tables(
-    tmp_path, mock_event
-):
+async def test_handle_migrate_scope_notes_missing_optional_tables(tmp_path, mock_event):
     """M1：图记忆关闭（缺 memory_atoms / graph_entries）时命令仍可用并提示跳过。"""
     handler, conn, _ = await _make_migration_handler(tmp_path, [OLD_SCOPE])
     try:
