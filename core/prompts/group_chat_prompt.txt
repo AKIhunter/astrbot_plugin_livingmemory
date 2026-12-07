@@ -11,6 +11,7 @@
 4. summary 体现你的人格语气,不要写成第三人称会议纪要;sentiment 反映群聊整体氛围。
 
 # 输出格式
+附加 privacy_level：可核实的公开事实为 public；普通群内事项为 ordinary；含保密要求、私人身份凭据、健康或亲密关系为 private；混合内容取最私密一档。不确定时填 private。该标签不授权跨群分享。
 只输出 JSON:
 {"summary": "第一人称群聊回忆", "topics": ["主题"], "key_facts": ["昵称+关键事实"], "participants": ["昵称"], "sentiment": "positive|neutral|negative", "importance": 0.7}
 importance 取 0.0-1.0(1-2 位小数:群体决策或共识≥0.9,有价值讨论 0.7-0.8,日常 0.5-0.6,闲聊 0.3-0.4,灌水≤0.2);topics 与 key_facts 各≤5 项。

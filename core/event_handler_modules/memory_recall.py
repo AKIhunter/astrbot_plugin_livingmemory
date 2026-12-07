@@ -20,6 +20,7 @@ from ..memory_scope import (
     resolve_event_memory_access,
 )
 from ..retrieval.recall_trace import trace_request_context
+from ..recall_audience import Audience
 from ..utils import (
     OperationContext,
     attach_profile_to_memory_injection,
@@ -280,6 +281,13 @@ class MemoryRecall:
                             persona_id=recall_persona_id,
                             # 频道公共记忆 + 旧格式用户作用域（解耦模式下）
                             extra_scopes=recall_access.extra_read_scopes or None,
+                            **(
+                                {"audience": Audience.from_event(event)}
+                                if self.config_manager.get(
+                                    "recall_engine.audience_trial", False
+                                )
+                                else {}
+                            ),
                         )
                     except asyncio.CancelledError:
                         raise
@@ -292,8 +300,12 @@ class MemoryRecall:
                         recalled_memories = []
                 # 用户档案是固定短块：不占 top_k 名额，只计入追加的注入字符预算。
                 # 档案按人格分区存储，读取用真实人格，不受检索开关影响（#438）。
-                profile_text = await self._load_profile_injection_text(
-                    recall_session_id, recall_access.persona_id
+                profile_text = (
+                    ""
+                    if self.config_manager.get("recall_engine.audience_trial", False)
+                    else await self._load_profile_injection_text(
+                        recall_session_id, recall_access.persona_id
+                    )
                 )
 
                 memory_str = ""
@@ -517,6 +529,8 @@ class MemoryRecall:
 
         try:
             if not self.config_manager.get("agent_tools.enable_recall_tool", True):
+                return
+            if self.config_manager.get("recall_engine.audience_trial", False):
                 return
             if not self.config_manager.get(
                 "agent_tools.enable_agentic_recall_beta", False

@@ -585,6 +585,7 @@ class PluginInitializer(InitializerFaissMixin):
                 "importance_decay.protected_importance_threshold", 1.0
             ),
             "importance_weight": get("recall_engine.importance_weight", 1.0),
+            "audience_trial": get("recall_engine.audience_trial", False),
             "min_importance_for_retrieval": get(
                 "recall_engine.min_importance_for_retrieval", 0.0
             ),

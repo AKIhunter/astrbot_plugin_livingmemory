@@ -11,6 +11,7 @@
 4. summary 体现你的人格语气,不要写成第三人称事件报告;sentiment 反映对话整体氛围。
 
 # 输出格式
+附加 privacy_level：公开可核实的事实为 public；普通日常为 ordinary；涉及保密要求或敏感个人信息为 private。混合或不确定时取 private。不得推断分享授权。
 只输出 JSON:
 {"summary": "第一人称私聊回忆", "topics": ["主题"], "key_facts": ["昵称+关键事实"], "sentiment": "positive|neutral|negative", "importance": 0.7}
 importance 取 0.0-1.0(1-2 位小数:关键需求或决策≥0.9,明确计划或信息 0.7-0.8,日常交流 0.5-0.6,次要闲聊 0.3-0.4,无实质内容≤0.2);topics 与 key_facts 各≤5 项。

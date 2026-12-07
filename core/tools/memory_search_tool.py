@@ -152,6 +152,10 @@ class MemorySearchTool(FunctionTool[AstrAgentContext]):
                     }
                     if extra_scopes:
                         search_kwargs["extra_scopes"] = extra_scopes
+                    if self.config_manager.get("recall_engine.audience_trial", False):
+                        from ..recall_audience import Audience
+
+                        search_kwargs["audience"] = Audience.from_event(event)
                     memories = await self.memory_engine.search_memories(**search_kwargs)
 
                 serialized_results = []

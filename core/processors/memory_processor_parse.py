@@ -409,6 +409,9 @@ def build_storage_format(
     if superseded_ids:
         metadata["superseded_memory_ids"] = list(superseded_ids)
     profile_updates = structured_data.get("profile_updates")
+    level = structured_data.get("privacy_level")
+    if level in ("public", "ordinary", "private"):
+        metadata["privacy_level"] = level
     if profile_updates:
         metadata["profile_updates"] = list(profile_updates)
 

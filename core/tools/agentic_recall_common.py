@@ -51,6 +51,14 @@ async def resolve_tool_access(
         error 为 None 表示允许。
     """
     event = wrapper_context.context.event
+    if config_manager.get("recall_engine.audience_trial", False):
+        return (
+            event,
+            None,
+            None,
+            None,
+            {"error": "Beta recall unavailable in audience trial"},
+        )
     access = await resolve_event_memory_access(config_manager, plugin_context, event)
     if not access.allowed:
         return event, None, None, None, {"error": "memory access is not allowed"}

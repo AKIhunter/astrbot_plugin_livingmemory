@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from types import SimpleNamespace
 
 from ..faiss_async_persist import get_async_persister
+from ..recall_audience import eligible
 from ..memory_scope import (
     adapter_sql,
     adapter_visible,
@@ -142,6 +143,7 @@ async def retrieve_vectors(db, query, k, filters, *, source_key="id"):
     # 每轮只需查询新增的 kNN id。
     documents_by_id: dict[int, dict] = {}
 
+    view = eligible.get()
     while True:
         if native:
             persister = get_async_persister(storage)
@@ -195,6 +197,8 @@ async def retrieve_vectors(db, query, k, filters, *, source_key="id"):
         results = []
         seen = set()
         for hit in raw:
+            if view and hit.data.get("id") not in view.scores:
+                continue
             metadata = hit.data.get("metadata") or {}
             if isinstance(metadata, str):
                 try:

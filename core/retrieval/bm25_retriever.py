@@ -17,6 +17,7 @@ from astrbot.api import logger
 from ...storage.sqlite_connection import open_connection
 from ..memory_scope import adapter_sql, memory_scope_sql
 from ..processors.text_processor import TextProcessor
+from ..recall_audience import eligible
 
 _CJK_RUN = re.compile(r"[一-鿿]+")
 
@@ -250,6 +251,10 @@ class BM25Retriever:
         if persona_id is not None:
             filters.append(f"json_extract({metadata_sql}, '$.persona_id') = ?")
             params.append(persona_id)
+        view = eligible.get()
+        if view:
+            filters.append("d.id IN (SELECT value FROM json_each(?))")
+            params.append(view.ids_json)
         params.append(max(0, limit))
 
         async with self._read_connect() as db:

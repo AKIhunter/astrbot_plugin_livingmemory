@@ -299,7 +299,8 @@ class LivingMemoryPlugin(Star):
         recall_enabled = bool(
             self.config_manager.get("agent_tools.enable_recall_tool", True)
         )
-        beta_enabled = recall_enabled and bool(
+        trial = self.config_manager.get("recall_engine.audience_trial", False)
+        beta_enabled = recall_enabled and not trial and bool(
             self.config_manager.get("agent_tools.enable_agentic_recall_beta", False)
         )
 
@@ -340,7 +341,7 @@ class LivingMemoryPlugin(Star):
                     memory_engine=self.initializer.memory_engine,
                 )
             )
-        if self.config_manager.get("agent_tools.enable_profile_tool", False):
+        if not trial and self.config_manager.get("agent_tools.enable_profile_tool", False):
             tools.append(
                 UpdateUserProfileTool(
                     context=self.context,

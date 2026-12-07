@@ -23,6 +23,7 @@ class AdapterAccess:
 
     adapter_id: str
     adapter_ids: tuple[str, ...] | None
+    bot_id: str = ""
 
 
 current_adapter_access: ContextVar[AdapterAccess | None] = ContextVar(
@@ -51,7 +52,9 @@ def adapter_access(config: Any, event: Any, *, write: bool = False):
         members = parse_value_list(shared)
         if members:
             allowed = tuple(sorted(members)) if adapter_id in members else (adapter_id,)
-    token = current_adapter_access.set(AdapterAccess(adapter_id, allowed))
+    token = current_adapter_access.set(
+        AdapterAccess(adapter_id, allowed, _event_value(event, "get_self_id"))
+    )
     try:
         yield
     finally:

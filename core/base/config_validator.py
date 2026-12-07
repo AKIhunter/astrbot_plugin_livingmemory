@@ -24,6 +24,7 @@ class SessionManagerConfig(BaseModel):
 class RecallEngineConfig(BaseModel):
     """回忆引擎配置"""
 
+    audience_trial: bool = False
     top_k: int = Field(default=5, ge=0, le=50)
     max_k: int = Field(default=10, ge=1, le=50)
     importance_weight: float = Field(default=1.0, ge=0.0, le=10.0)

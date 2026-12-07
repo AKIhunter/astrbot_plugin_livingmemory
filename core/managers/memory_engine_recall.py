@@ -25,6 +25,7 @@ from ..memory_scope import (
     normalize_memory_scopes,
 )
 from ..memory_transfer import memory_import_key
+from ..recall_audience import Audience, eligible, load_eligible
 from ..retrieval.hybrid_retriever import HybridResult
 from ..retrieval.recall_trace import current_trace_context, snapshot_candidates
 from ..retrieval.route_execution import search_route
@@ -78,6 +79,7 @@ class MemoryEngineRecallMixin:
         *,
         extra_scopes: list[str] | None = None,
         track_access: bool = False,
+        audience: Audience | None = None,
     ) -> list[HybridResult]:
         """
         检索相关记忆
@@ -113,6 +115,16 @@ class MemoryEngineRecallMixin:
         if recorder is not None and recorder.enabled:
             trace = self._begin_recall_trace(recorder, query, scope_filter, persona_id)
             rejected = {}
+        token = None
+        if self.config.get("audience_trial"):
+            if audience is None or not session_id or k <= 0:
+                return []
+            view = await load_eligible(
+                self.db_connection, audience, scope_filter, persona_id
+            )
+            if not view.scores:
+                return []
+            token = eligible.set(view)
         try:
             return await self._search_memories_impl(
                 query,
@@ -130,11 +142,15 @@ class MemoryEngineRecallMixin:
                 trace.notes.append("cancelled")
                 recorder.commit(trace)
             raise
+
         except Exception as exc:
             if trace is not None and recorder is not None:
                 trace.error = f"{type(exc).__name__}: {exc}"[:300]
                 recorder.commit(trace)
             raise
+        finally:
+            if token is not None:
+                eligible.reset(token)
 
     def _begin_recall_trace(
         self,
@@ -179,6 +195,9 @@ class MemoryEngineRecallMixin:
         """召回主流程；trace 为 None 时只多一次布尔判断。"""
         trace_active = trace is not None and recorder is not None
         cache_key = self._search_cache_key(query, k, scope_filter, persona_id)
+        view = eligible.get()
+        if view is not None:
+            cache_key += ("audience-v1", view.audience, view.revision)
         cached_results = self._get_cached_search_results(cache_key)
         if cached_results is not None:
             if trace_active:
@@ -226,7 +245,7 @@ class MemoryEngineRecallMixin:
 
         # 执行混合检索 / 双路检索
         diagnostics: dict[str, Any] | None = {} if trace_active else None
-        if self.dual_route_retriever is not None:
+        if self.dual_route_retriever is not None and view is None:
             results = await self.dual_route_retriever.search(
                 query,
                 k,
@@ -241,7 +260,7 @@ class MemoryEngineRecallMixin:
                 raise RuntimeError("混合检索器未初始化")
             hybrid_started = time.perf_counter()
             results = await self.hybrid_retriever.search(
-                query, k, scope_filter, persona_id
+                query, max(3 * k, 20) if view else k, scope_filter, persona_id
             )
             if trace_active:
                 recorder.route(
@@ -251,7 +270,7 @@ class MemoryEngineRecallMixin:
                     ms=(time.perf_counter() - hybrid_started) * 1000.0,
                 )
 
-        if self.atom_retriever is not None:
+        if self.atom_retriever is not None and view is None:
             atoms_started = time.perf_counter()
             atom_results, atom_error = await search_route(
                 "atoms",
@@ -323,6 +342,22 @@ class MemoryEngineRecallMixin:
         if trace_active:
             self._record_filter_summary(trace, rejected, policy_before, len(results))
         resolved_ids = {result.doc_id for result in results}
+        if view:
+            results = sorted(
+                (
+                    replace(
+                        r,
+                        final_score=r.final_score + view.scores[r.doc_id],
+                        score_breakdown={
+                            **(r.score_breakdown or {}),
+                            "audience": view.scores[r.doc_id],
+                        },
+                    )
+                    for r in results
+                    if r.doc_id in view.scores
+                ),
+                key=lambda r: (-r.final_score, r.doc_id),
+            )
         recent_before = len(results)
         results = await self._merge_recent_memories(
             results,
@@ -445,6 +480,9 @@ class MemoryEngineRecallMixin:
         Returns:
             Candidates containing only live facts; fully expired parents are omitted.
         """
+        if eligible.get() is not None:
+            # Graph/atom snippets have no independent audience label in 2.15.2.
+            return [r for r in results if not r.metadata.get("atom_types")]
         if not results or not self.atom_enabled or self.atom_store is None:
             return results
         skip = skip_doc_ids or set()
@@ -1114,6 +1152,8 @@ class MemoryEngineRecallMixin:
         count: int,
         session_id: str | list[str] | None,
         persona_id: str | None,
+        *,
+        exclude_ids=(),
     ) -> list[HybridResult]:
         """按创建时间倒序取当前范围内的近期记忆，作为相关性不足时的补位候选。
 
@@ -1154,12 +1194,26 @@ class MemoryEngineRecallMixin:
                 "COALESCE(CAST(json_extract(metadata, '$.create_time') AS REAL), 0) >= ?"
             )
             params.append(time.time() - max_age_hours * 3600)
+        order = ""
+        view = eligible.get()
+        if view:
+            conditions.append("id IN (SELECT value FROM json_each(?))")
+            params.append(view.ids_json)
+            conditions.append("id NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(exclude_ids)))
+            order = (
+                "CASE WHEN json_extract(metadata,'$.source_session_id')=? THEN 2 "
+                "WHEN json_extract(metadata,'$.privacy_level')='public' THEN 1 ELSE 0 END DESC, "
+            )
+            params.append(view.audience.umo)
         params.append(max(count * 3, count))
 
         cursor = await self.db_connection.execute(
             "SELECT id, text, metadata FROM documents INDEXED BY idx_doc_create_time WHERE "
             + " AND ".join(conditions)
-            + " ORDER BY COALESCE(CAST(json_extract(metadata, '$.create_time') AS REAL), 0) DESC, id DESC LIMIT ?",
+            + " ORDER BY "
+            + order
+            + "COALESCE(CAST(json_extract(metadata, '$.create_time') AS REAL), 0) DESC, id DESC LIMIT ?",
             params,
         )
         rows = await cursor.fetchall()
@@ -1204,7 +1258,10 @@ class MemoryEngineRecallMixin:
             return results[:k]
 
         recent = await self._get_recent_memory_results(
-            recent_count, session_id, persona_id
+            recent_count,
+            session_id,
+            persona_id,
+            **({"exclude_ids": [r.doc_id for r in results]} if eligible.get() else {}),
         )
         selected = list(results)
         selected_ids = {result.doc_id for result in selected}

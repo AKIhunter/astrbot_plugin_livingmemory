@@ -157,6 +157,16 @@ class MemoryEngineCrudMixin:
             disclosed if disclosed is not None else full_metadata.get("disclosed")
         )
         access = current_adapter_access.get()
+        if self.config.get("audience_trial") and access and access.bot_id:
+            full_metadata["audience_bot_id"] = access.bot_id
+        if self.config.get("audience_trial"):
+            origin = str(full_metadata.get("source_session_id") or "").split(":")
+            if (
+                len(origin) == 3
+                and origin[1] == "GroupMessage"
+                and any(word in content for word in ("群主", "群规"))
+            ):
+                full_metadata.setdefault("subject_group_id", origin[2])
         full_metadata["adapter_id"] = full_metadata.get("adapter_id") or (
             access.adapter_id
             if access is not None
