@@ -5,7 +5,6 @@ LivingMemory commands use the `/lmem` prefix.
 | Command | Description |
 | --- | --- |
 | `/lmem status` | Show memory statistics and, while maintenance is active or abnormal, its state, progress, and message |
-| `/lmem diag [compact]` | Inspect database, graph, and backup diagnostics; pass `compact` to `VACUUM` and convert legacy main, graph-document, and conversation databases to `auto_vacuum=INCREMENTAL` (switching back requires running `VACUUM` again) |
 | `/lmem search <query> [k]` | Search long-term memories; `k` defaults to 5 |
 | `/lmem forget <id>` | Delete a specific memory |
 | `/lmem rebuild-index` | Rebuild or repair document indexes (full pass) |
@@ -16,7 +15,6 @@ LivingMemory commands use the `/lmem` prefix.
 | `/lmem reset` | Reset current session memory context |
 | `/lmem cleanup [preview\|exec]` | Clean old memory injection fragments from message history |
 | `/lmem trace [n\|id]` | Show recent recall trace summaries; pass a trace id for one detail (routes, rejection reasons, candidates, injected memories) |
-| `/lmem diag orphans` | (Admin) Read-only preview of orphan graph-vector candidates not referenced by `graph_entries` (count and sample IDs, no deletion) |
 | `/lmem help` | Show help |
 
 ## Index maintenance states

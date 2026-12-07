@@ -14,7 +14,7 @@ hero:
       text: 快速开始
       link: /guide/getting-started
     - theme: alt
-      text: 2.15.2 稳定版
+      text: 2.14.2 稳定版
       link: /releases
 features:
   - title: 自动长期记忆
@@ -43,9 +43,9 @@ flowchart LR
     ENGINE --> API["Dashboard 与 Agent 工具"]
 ```
 
-## 2.15.2 已发布
+## 2.14.2 已发布
 
-2.15.2 全面适配 AstrBot 4.30 统一会话配置覆盖、有效配置人格解析、WebChat `turn_id` 回滚对账、Steering 去重、公共 `astrbot.api.*` 导出、`bot_language: auto` 会话语言跟随与 Dashboard 宿主 `themeColors` 主题色同步，并保持 `>=4.24.2,<5` 向下兼容。下载与升级步骤见[版本与升级](/releases)。
+2.14.2 修复昵称被误判导致记忆总结失败的问题，并让重试沿用原片段范围。下载与升级步骤见[版本与升级](/releases)。
 
 ## 这份文档适合谁？
 

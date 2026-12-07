@@ -5,6 +5,7 @@ Tests for config manager and validator behavior.
 from unittest.mock import patch
 
 import pytest
+
 from astrbot_plugin_livingmemory.core.base.config_manager import ConfigManager
 from astrbot_plugin_livingmemory.core.base.config_validator import validate_config
 from astrbot_plugin_livingmemory.core.base.exceptions import ConfigurationError
@@ -127,7 +128,9 @@ def test_validate_config_accepts_merged_model_shape() -> None:
 
 
 def test_validate_config_accepts_retrieval_importance_threshold() -> None:
-    config = validate_config({"recall_engine": {"min_importance_for_retrieval": 0.65}})
+    config = validate_config(
+        {"recall_engine": {"min_importance_for_retrieval": 0.65}}
+    )
 
     assert config.recall_engine.min_importance_for_retrieval == 0.65
 
@@ -215,14 +218,3 @@ def test_config_manager_graph_memory_property() -> None:
     assert manager.graph_memory["enabled"] is False
     assert manager.get("graph_memory.graph_route_weight") == 0.35
     assert manager.get("graph_memory.document_route_weight") == 0.65
-
-
-def test_retrieval_timeout_seconds_validated_by_config_manager() -> None:
-    """recall_engine.retrieval_timeout_seconds should pass validation and reject out-of-range values (#482)."""
-    assert ConfigManager().get("recall_engine.retrieval_timeout_seconds") == 10.0
-
-    manager = ConfigManager({"recall_engine": {"retrieval_timeout_seconds": 1.5}})
-    assert manager.get("recall_engine.retrieval_timeout_seconds") == 1.5
-
-    with pytest.raises(ConfigurationError):
-        ConfigManager({"recall_engine": {"retrieval_timeout_seconds": 0.1}})

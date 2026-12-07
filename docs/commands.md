@@ -5,7 +5,6 @@ LivingMemory 的命令统一使用 `/lmem` 前缀。
 | 命令 | 说明 |
 | --- | --- |
 | `/lmem status` | 查看记忆库统计；索引维护进行中或异常时同时显示状态、进度和消息 |
-| `/lmem diag [compact]` | 查看数据库/图谱/备份诊断信息；传入 `compact` 对主库、图文档库和会话库执行 `VACUUM` 压缩并将历史库转为 `auto_vacuum=INCREMENTAL`（切回旧模式需要再次执行 `VACUUM`） |
 | `/lmem search <query> [k]` | 搜索长期记忆，`k` 默认为 5 |
 | `/lmem forget <id>` | 删除指定记忆 |
 | `/lmem rebuild-index` | 重建或补写文档索引（全量） |
@@ -16,7 +15,6 @@ LivingMemory 的命令统一使用 `/lmem` 前缀。
 | `/lmem reset` | 重置当前会话记忆上下文 |
 | `/lmem cleanup [preview\|exec]` | 清理历史消息中的旧记忆注入片段 |
 | `/lmem trace [n\|id]` | 查看最近召回追踪摘要；传入追踪 id 时显示单条详情（路由、过滤原因、候选与注入） |
-| `/lmem diag orphans` | （管理员）只读预览未被 `graph_entries` 引用的孤儿图向量候选数量与样例 ID（不执行删除） |
 | `/lmem help` | 显示帮助 |
 
 ## 索引维护状态
